@@ -7,7 +7,7 @@ import fieldGuide from "../../data/seed/field_guide.json";
 type ModelSpec = { id: string; thinking: string | null };
 const thinkingFor = (id: string) => (/3\.8|pro/.test(id) ? "low" : "minimal");
 export const MODELS = (): ModelSpec[] =>
-  [...new Set([process.env.GEMINI_MODEL || "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"])].map((id) => ({ id, thinking: thinkingFor(id) }));
+  [...new Set([process.env.GEMINI_MODEL || "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"])].map((id) => ({ id, thinking: thinkingFor(id) }));
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 const budget = () => Number(process.env.COPILOT_BUDGET_MS) || 30000; // answer target (the function itself may run 300 s)
 const PER_CALL_MS = 12000;           // one slow model call must not eat the whole budget

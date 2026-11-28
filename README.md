@@ -162,7 +162,7 @@ The thresholds are editable under Execution → Thresholds. Each one is evaluate
 
 **Model and timing**
 - Gemini REST `generateContent` with function calling.
-- Model order: `gemini-3.6-flash` (thinking `minimal`), then `gemini-3.5-flash-lite`, then `gemini-3.8-flash` (thinking `low`; 3.8 rejects `minimal`). `GEMINI_MODEL` overrides the first model.
+- Model order: `gemini-3.5-flash-lite` (thinking `minimal`; ~1 s per call in testing), then `gemini-3.6-flash` (`minimal`), then `gemini-3.8-flash` (thinking `low`; 3.8 rejects `minimal`). 3.6 Flash timed out at 12 s on 3 of 3 calls during the live tests, so it is the backup. `GEMINI_MODEL` overrides the first model.
 - Each answer has a 30 s budget; the Vercel function runs with `maxDuration = 300`.
 - At most **3 tool rounds**, and tools in the same round run in parallel.
 - Each model call is retried once on 429/5xx, then the next model is tried. Gathered results are passed to that model as text, because thought signatures are model-specific.

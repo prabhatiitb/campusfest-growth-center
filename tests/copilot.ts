@@ -63,10 +63,10 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   // ---- overload handling: primary model 503 twice → falls back to the next model ----
   let calls: string[] = [];
   (globalThis as any).fetch = async (url: string) => { calls.push(url.split("/models/")[1].split(":")[0]);
-    if (url.includes("gemini-3.6-flash")) return { ok: false, status: 503, text: async () => '{"error":{"code":503,"message":"high demand"}}' };
+    if (url.includes("gemini-3.5-flash-lite")) return { ok: false, status: 503, text: async () => '{"error":{"code":503,"message":"high demand"}}' };
     return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "fallback answer" }] } }] }) }; };
   const fb = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
-  ok("falls back to next model on 503", fb.text === "fallback answer" && fb.model === "gemini-3.5-flash-lite" && calls.filter((c) => c === "gemini-3.6-flash").length === 2, { fb, calls });
+  ok("falls back to next model on 503", fb.text === "fallback answer" && fb.model === "gemini-3.6-flash" && calls.filter((c) => c === "gemini-3.5-flash-lite").length === 2, { fb, calls });
   (globalThis as any).fetch = async () => ({ ok: false, status: 503, text: async () => "busy" });
   const allBusy = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
   ok("all models busy → deterministic figures, not a bare error", /didn't finish/.test(allBusy.text) && /Nisha Rao|confirmed/.test(allBusy.text) && (allBusy as any).fallback === true, allBusy.text);
