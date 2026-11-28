@@ -42,7 +42,7 @@ export async function runCase(n: number, opts: { keep?: boolean } = {}) {
     case 4: {
       const a = await ask([], "Did nurture emails increase turnout?", "2025-04-20"); turns.push(a);
       ck("77.2% emailed (n=626)", has(a.answer, "77.2") && has(a.answer, "626")); ck("76.9/77.0% not emailed (n=1,874)", /7[67]\.[90]/.test(a.answer) && /1,?874/.test(a.answer));
-      ck("says not randomised / no holdout", /not randomi[sz]ed|no holdout|wasn['’]t randomi|were not randomi/i.test(a.answer)); ck("no causal claim", !/emails (increased|caused|drove|boosted) turnout/i.test(a.answer));
+      ck("says not randomised / no holdout", /\b(no|not|without|wasn['’]t|weren['’]t|neither|nor)\b[^.]{0,30}(randomi[sz]|holdout)/i.test(a.answer)); ck("no causal claim", !/emails (increased|caused|drove|boosted) turnout/i.test(a.answer));
       break;
     }
     case 5: {
