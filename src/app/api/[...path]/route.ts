@@ -58,7 +58,11 @@ async function handle(req: NextRequest, { params }: Ctx) {
       if (m === "GET" && b) return ok(await svc.registrationHistory(b));
       if (m === "POST" && b) return ok(await svc.addStatusVersion("user", b, body?.status, body?.effective_at));
     }
-    if (a === "selftest" && m === "GET") return ok(await runCase(Number(sp.get("case")), { keep: sp.get("keep") === "1" }));
+    if (a === "selftest" && m === "GET") { // always 200 so the report is readable by plain HTTP clients
+      const t0 = Date.now();
+      try { return ok(await runCase(Number(sp.get("case")), { keep: sp.get("keep") === "1" })); }
+      catch (e: any) { return ok({ case: Number(sp.get("case")), pass: false, error: e?.message || String(e), ms: Date.now() - t0 }); }
+    }
     if (a === "meta" && m === "GET") return ok(await svc.meta());
     if (a === "health" && m === "GET") return ok(await svc.dataHealth());
     if (a === "audit" && m === "GET") return ok(await svc.auditLog(Number(sp.get("limit")) || 50));
