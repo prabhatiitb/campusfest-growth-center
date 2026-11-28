@@ -12,7 +12,7 @@ const noTools = (r: any) => !r.trace?.length;
 async function ask(history: { role: "user" | "model"; text: string }[], question: string, as_of: string) {
   const t0 = Date.now();
   const r: any = await chat(history, question, { as_of, page: "Overview" });
-  return { question, as_of, answer: r.text, latency_ms: Date.now() - t0, model: r.model, fallback: !!r.fallback, tools: (r.trace || []).map((t: any) => `${t.name}(${JSON.stringify(t.args || {})})`), drafts: r.drafts || [], raw: r };
+  return { question, as_of, answer: r.text, latency_ms: Date.now() - t0, model: r.model, fallback: !!r.fallback, tools: (r.trace || []).map((t: any) => `${t.name}(${JSON.stringify(t.args || {})})`), drafts: r.drafts || [], attempts: (r.attempts || []).map((x: any) => `${x.model}:${x.status.slice(0, 40)}:${x.ms}ms`), raw: r };
 }
 const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 

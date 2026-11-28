@@ -253,6 +253,7 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   const elapsed = () => Date.now() - started;
   const BUDGET_MS = budget(), FALLBACK_AT = 0.8 * BUDGET_MS; // past 80%: no more tools, answer from what was gathered
   const gathered: { name: string; args: any; result: any }[] = [];
+  const attempts: { model: string; status: string; ms: number }[] = []; // diagnostics: every Gemini call
 
   const body = (spec: ModelSpec, c: any[], mustAnswer: boolean) => ({
     systemInstruction: { parts: [{ text: systemPrompt(ctx) + (mustAnswer ? "\n\nANSWER NOW from the tool results above; do not call tools. If something you needed is missing, say what is missing." : "") }] },
@@ -266,12 +267,13 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
       const remaining = hardStop - elapsed();
       if (remaining < 2500) throw new Busy("time budget used");
       const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), Math.min(PER_CALL_MS, remaining - 500));
-      let res: Response;
+      let res: Response; const c0 = Date.now();
+      const note = (st: string) => attempts.push({ model: spec.id, status: st, ms: Date.now() - c0 });
       try { res = await fetch(`${API(spec.id)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(spec, c, mustAnswer)), signal: ac.signal }); }
-      catch (e: any) { clearTimeout(timer); if (e?.name === "AbortError") throw new Busy(`${spec.id} timed out`); throw new Busy(`${spec.id} network error`); }
+      catch (e: any) { clearTimeout(timer); note(e?.name === "AbortError" ? "timeout" : "network"); if (e?.name === "AbortError") throw new Busy(`${spec.id} timed out`); throw new Busy(`${spec.id} network error`); }
       clearTimeout(timer);
-      if (res.ok) return res.json();
-      const t = await res.text();
+      if (res.ok) { const j = await res.json(); note("200"); return j; }
+      const t = await res.text(); note(`${res.status} ${t.slice(0, 80)}`);
       if (res.status === 400 && spec.thinking && /thinking/i.test(t)) { spec.thinking = spec.thinking === "minimal" ? "low" : null; attempt--; continue; } // level not supported → step up / drop
       if (RETRYABLE.has(res.status)) { if (attempt === 0) { emit({ type: "status", text: `Gemini busy (${res.status}) — retrying…` }); await sleep(800); continue; } throw new Busy(`${spec.id} ${res.status}`); }
       if (res.status === 404) throw new Busy(`${spec.id} not available`);
@@ -301,7 +303,7 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
         const content = j.candidates?.[0]?.content;
         if (!content?.parts?.length) { if (mustAnswer) throw new Busy("empty answer"); return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model: spec.id, ms: elapsed() }; }
         const calls = content.parts.filter((p: any) => p.functionCall);
-        if (!calls.length || mustAnswer) return { text: textOf(content) || "(no answer)", drafts: dedupe(drafts), trace, model: spec.id, ms: elapsed(), rounds };
+        if (!calls.length || mustAnswer) return { text: textOf(content) || "(no answer)", drafts: dedupe(drafts), trace, model: spec.id, ms: elapsed(), rounds, attempts };
         rounds++;
         contents.push(content); // keep the model turn verbatim (thought signatures)
         const responses = await Promise.all(calls.map(async (p: any) => {
@@ -329,7 +331,7 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
     }
   }
   const reason = busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded";
-  return { text: await fallbackAnswer(reason, gathered, ctx), drafts, trace, model: null, busy, fallback: true, ms: elapsed() };
+  return { text: await fallbackAnswer(reason, gathered, ctx), drafts, trace, model: null, busy, fallback: true, ms: elapsed(), attempts };
 }
 
 // exported for tests
