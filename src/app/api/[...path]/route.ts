@@ -1,8 +1,8 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import * as svc from "@/lib/service";
 import { resetData } from "@/lib/db";
 import { chat } from "@/lib/copilot";
-import { runCase } from "@/lib/selftest";
+import { runCase, startRun, finishRun, getRun } from "@/lib/selftest";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -59,9 +59,13 @@ async function handle(req: NextRequest, { params }: Ctx) {
       if (m === "POST" && b) return ok(await svc.addStatusVersion("user", b, body?.status, body?.effective_at));
     }
     if (a === "selftest" && m === "GET") { // always 200 so the report is readable by plain HTTP clients
-      const t0 = Date.now();
-      try { return ok(await runCase(Number(sp.get("case")), { keep: sp.get("keep") === "1" })); }
-      catch (e: any) { return ok({ case: Number(sp.get("case")), pass: false, error: e?.message || String(e), ms: Date.now() - t0 }); }
+      if (sp.get("run")) return ok(await getRun(Number(sp.get("run"))));
+      const n = Number(sp.get("case")), keep = sp.get("keep") === "1";
+      if (sp.get("wait") === "1") { const t0 = Date.now(); try { return ok(await runCase(n, { keep })); } catch (e: any) { return ok({ case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }); } }
+      // default: start in the background and return a run id; poll /api/selftest?run=<id>
+      const id = await startRun(n);
+      after(async () => { const t0 = Date.now(); let r: any; try { r = await runCase(n, { keep }); } catch (e: any) { r = { case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }; } await finishRun(id, r); });
+      return ok({ run: id, case: n, status: "running", poll: `/api/selftest?run=${id}` });
     }
     if (a === "meta" && m === "GET") return ok(await svc.meta());
     if (a === "health" && m === "GET") return ok(await svc.dataHealth());

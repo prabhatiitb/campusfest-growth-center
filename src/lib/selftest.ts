@@ -113,3 +113,14 @@ export async function runCase(n: number, opts: { keep?: boolean } = {}) {
   const latency = turns.filter((t) => t.latency_ms).map((t) => t.latency_ms);
   return { case: n, pass: checks.every((c) => c.pass), max_latency_ms: latency.length ? Math.max(...latency.slice(n === 2 ? 1 : 0)) : null, checks, turns: turns.map((t) => (t.raw ? pub(t) : t)) };
 }
+
+// ---- background runs (results stored so short-timeout HTTP clients can poll) ----
+const ensure = () => q(`CREATE TABLE IF NOT EXISTS selftest_runs (id serial PRIMARY KEY, test_case int, started_at timestamptz DEFAULT now(), finished_at timestamptz, result jsonb)`);
+export async function startRun(n: number) { await ensure(); return (await q(`INSERT INTO selftest_runs (test_case) VALUES ($1) RETURNING id`, [n]))[0].id as number; }
+export async function finishRun(id: number, r: any) { await q(`UPDATE selftest_runs SET finished_at = now(), result = $2::text::jsonb WHERE id = $1`, [id, JSON.stringify(r)]); }
+export async function getRun(id: number) {
+  await ensure();
+  const [r] = await q(`SELECT id, test_case, started_at::text AS started_at, finished_at::text AS finished_at, result FROM selftest_runs WHERE id = $1`, [id]);
+  if (!r) return { error: "unknown run" };
+  return { run: r.id, case: r.test_case, status: r.finished_at ? "done" : "running", started_at: r.started_at, finished_at: r.finished_at, result: typeof r.result === "string" ? JSON.parse(r.result) : r.result };
+}
