@@ -19,6 +19,7 @@ export default function DataPage() {
       <div>
         <h1 className="text-xl font-semibold text-navy">Data, definitions & audit trail</h1>
         <p className="text-sm text-slate">How every number in the app is cleaned and counted — the same rules the Copilot follows.</p>
+        <p className="mt-1 rounded-md border border-amber/50 bg-amber/5 px-2 py-1 text-xs text-amber">Shared demo: edits are visible to every reviewer. ‘Restore original 2025 data’ resets.</p>
       </div>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card title="Import-retry duplicates removed (by stable ID)">
@@ -43,6 +44,7 @@ export default function DataPage() {
       <Card title="Counting rules">
         <ol className="list-decimal space-y-1 pl-5 text-sm">{d.rules.map((r: string) => <li key={r}>{r}</li>)}</ol>
       </Card>
+      <div id="audit" />
       <Card title="Audit trail — every change made in the app">
         {!log.data ? <Loading /> : !log.data.length ? <p className="text-sm text-slate">No edits yet.</p> : (
           <div className="max-h-[420px] overflow-auto"><table className="t"><thead><tr><th>When (UTC)</th><th>Actor</th><th>Action</th><th>Entity</th><th>Detail</th></tr></thead>

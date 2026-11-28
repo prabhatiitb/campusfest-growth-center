@@ -2,10 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import * as svc from "@/lib/service";
 import { resetData } from "@/lib/db";
 import { chat } from "@/lib/copilot";
+import { runCase } from "@/lib/selftest";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300; // Vercel Hobby maximum with Fluid compute
 
 type Ctx = { params: Promise<{ path: string[] }> };
 const ok = (data: any, status = 200) => NextResponse.json(data, { status, headers: { "cache-control": "no-store" } });
@@ -57,6 +58,8 @@ async function handle(req: NextRequest, { params }: Ctx) {
       if (m === "GET" && b) return ok(await svc.registrationHistory(b));
       if (m === "POST" && b) return ok(await svc.addStatusVersion("user", b, body?.status, body?.effective_at));
     }
+    if (a === "selftest" && m === "GET") return ok(await runCase(Number(sp.get("case")), { keep: sp.get("keep") === "1" }));
+    if (a === "meta" && m === "GET") return ok(await svc.meta());
     if (a === "health" && m === "GET") return ok(await svc.dataHealth());
     if (a === "audit" && m === "GET") return ok(await svc.auditLog(Number(sp.get("limit")) || 50));
     if (a === "reset" && m === "POST") { await resetData(body?.scope === "all" ? "all" : "data"); return ok({ reset: body?.scope === "all" ? "all" : "data" }); }
@@ -64,8 +67,19 @@ async function handle(req: NextRequest, { params }: Ctx) {
       const msg = String(body?.message || "").slice(0, 2000);
       if (!msg.trim()) return bad("Empty message");
       const history = Array.isArray(body?.history) ? body.history.filter((t: any) => (t.role === "user" || t.role === "model") && typeof t.text === "string").map((t: any) => ({ role: t.role, text: t.text.slice(0, 4000) })) : [];
-      const r = await chat(history, msg, { as_of: svc.clampDay(body?.as_of), page: String(body?.page || "Overview").slice(0, 40) });
-      return ok(r);
+      const ctx = { as_of: svc.clampDay(body?.as_of), page: String(body?.page || "Overview").slice(0, 40) };
+      if (!body?.stream) return ok(await chat(history, msg, ctx));
+      // NDJSON stream: progress events while tools run, then the final result
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(ctrl) {
+          const send = (o: any) => { try { ctrl.enqueue(enc.encode(JSON.stringify(o) + "\n")); } catch {} };
+          try { const r = await chat(history, msg, ctx, (e) => send(e)); send({ type: "result", ...r }); }
+          catch (e: any) { send({ type: "error", error: e?.message || String(e) }); }
+          finally { ctrl.close(); }
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" } });
     }
     return bad(`No route for ${m} /api/${path.join("/")}`, 404);
   } catch (e: any) {

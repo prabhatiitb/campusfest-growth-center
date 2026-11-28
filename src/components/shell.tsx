@@ -3,6 +3,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
 import Copilot from "./copilot";
+import { useApi } from "@/lib/client";
 
 const AsOfCtx = createContext<{ asOf: string; setAsOf: (d: string) => void }>({ asOf: "2025-04-20", setAsOf: () => {} });
 export const useAsOf = () => useContext(AsOfCtx);
@@ -29,6 +30,8 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => { try { const s = localStorage.getItem("gc-asof"); if (s) setAsOfState(s); } catch {} }, []);
   const setAsOf = (d: string) => { if (!d) return; setAsOfState(d); try { localStorage.setItem("gc-asof", d); } catch {} };
   const ask = (q: string) => { setOpen(true); setPending(q); };
+  const meta = useApi<any>("/api/meta");
+  const edited = meta.data?.edited_rows > 0;
   return (
     <AsOfCtx.Provider value={{ asOf, setAsOf }}>
       <CopilotCtx.Provider value={{ open, setOpen, ask }}>
@@ -49,6 +52,8 @@ export default function Shell({ children }: { children: React.ReactNode }) {
                 })}
               </nav>
               <div className="ml-auto flex flex-wrap items-center gap-2">
+                {edited && <Link href="/data#audit" title="Shared demo: edits are visible to every reviewer. 'Restore original 2025 data' on Data & rules resets." className="rounded-md border border-amber/60 bg-amber/10 px-2 py-1 text-xs font-medium text-amber">{meta.data.audit_since_reset} edit{meta.data.audit_since_reset === 1 ? "" : "s"} in audit trail · {meta.data.edited_rows} rows changed</Link>}
+                <Link href="/method" className={`rounded-md px-2 py-1 text-xs ${path.startsWith("/method") ? "bg-navy text-white" : "text-slate underline hover:text-navy"}`}>README / Method</Link>
                 <span className="lbl">As of</span>
                 <input type="date" className="inp w-[150px] num" min="2025-01-15" max="2025-04-20" value={asOf} onChange={(e) => setAsOf(e.target.value)} aria-label="Snapshot date" />
                 <div className="hidden xl:flex gap-1">

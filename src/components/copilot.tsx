@@ -5,7 +5,29 @@ import { api } from "@/lib/client";
 
 type Draft = { title: string; description: string; owner_name: string | null; due_date: string | null; priority: string; campaign_id: string | null; bet: string | null; metric: string | null; rationale: string; state?: "open" | "saved" | "discarded"; saved_id?: number };
 type Trace = { name: string; args: any; ok: boolean; summary: string };
-type Msg = { role: "user" | "model"; text: string; trace?: Trace[]; drafts?: Draft[]; error?: boolean };
+type Msg = { role: "user" | "model"; text: string; trace?: Trace[]; drafts?: Draft[]; error?: boolean; ms?: number; fallback?: boolean };
+
+// Reads the NDJSON progress stream from /api/copilot; calls onStep for each tool/status event.
+async function askStream(payload: any, onStep: (s: string, kind: "status" | "tool") => void) {
+  const res = await fetch("/api/copilot", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...payload, stream: true }) });
+  if (!res.ok || !res.body) { const j = await res.json().catch(() => ({})); throw new Error(j.error || (res.status === 504 ? "The server took too long. Please ask again." : `Request failed (${res.status})`)); }
+  const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = ""; let final: any = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) buf += dec.decode(value, { stream: true });
+    let i: number;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      const ev = JSON.parse(line);
+      if (ev.type === "status") onStep(ev.text, "status"); else if (ev.type === "tool") onStep(ev.label, "tool");
+      else if (ev.type === "result") final = ev; else if (ev.type === "error") throw new Error(ev.error);
+    }
+    if (done) break;
+  }
+  if (!final) throw new Error("The answer stream ended early. Please ask again.");
+  return final;
+}
 
 const SUGGEST = [
   "Which campaigns are underperforming as of this date, and why?",
@@ -62,6 +84,7 @@ export default function Copilot({ open, onClose, pending, clearPending, asOf, pa
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [steps, setSteps] = useState<string[]>([]); const [status, setStatus] = useState("");
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => { try { const s = sessionStorage.getItem("gc-chat"); if (s) setMsgs(JSON.parse(s)); } catch {} }, []);
   useEffect(() => { try { sessionStorage.setItem("gc-chat", JSON.stringify(msgs.slice(-40))); } catch {} end.current?.scrollIntoView({ behavior: "smooth" }); }, [msgs]);
@@ -70,10 +93,11 @@ export default function Copilot({ open, onClose, pending, clearPending, asOf, pa
   async function send(text: string) {
     const q = text.trim(); if (!q || busy) return;
     const history = msgs.filter((m) => !m.error).map((m) => ({ role: m.role, text: m.text }));
-    setMsgs((m) => [...m, { role: "user", text: q }]); setInput(""); setBusy(true);
+    setMsgs((m) => [...m, { role: "user", text: q }]); setInput(""); setBusy(true); setSteps([]); setStatus("Thinking…");
+    const t0 = Date.now();
     try {
-      const r = await api("POST", "/api/copilot", { message: q, history, as_of: asOf, page });
-      setMsgs((m) => [...m, { role: "model", text: r.text, trace: r.trace, drafts: (r.drafts || []).map((d: Draft) => ({ ...d, state: "open" })) }]);
+      const r = await askStream({ message: q, history, as_of: asOf, page }, (s, kind) => kind === "tool" ? setSteps((x) => (x.includes(s) ? x : [...x, s])) : setStatus(s));
+      setMsgs((m) => [...m, { role: "model", text: r.text, trace: r.trace, ms: Date.now() - t0, fallback: !!r.fallback, drafts: (r.drafts || []).map((d: Draft) => ({ ...d, state: "open" })) }]);
     } catch (e: any) { setMsgs((m) => [...m, { role: "model", text: `Copilot error: ${e.message}`, error: true }]); }
     finally { setBusy(false); }
   }
@@ -105,7 +129,7 @@ export default function Copilot({ open, onClose, pending, clearPending, asOf, pa
                 <Rich text={m.text} />
                 {!!m.trace?.length && (
                   <details className="text-[11px] text-slate">
-                    <summary className="cursor-pointer select-none">Data used ({m.trace.length} {m.trace.length === 1 ? "query" : "queries"})</summary>
+                    <summary className="cursor-pointer select-none">Data used ({m.trace.length} {m.trace.length === 1 ? "query" : "queries"}){m.ms ? ` · ${(m.ms / 1000).toFixed(1)} s` : ""}</summary>
                     <ul className="mt-1 space-y-1">{m.trace.map((t, j) => <li key={j} className="rounded bg-tint px-2 py-1 font-mono"><span className={t.ok ? "text-teal" : "text-coral"}>{t.name}</span>({Object.entries(t.args || {}).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(", ").slice(0, 160)})</li>)}</ul>
                   </details>
                 )}
@@ -114,7 +138,12 @@ export default function Copilot({ open, onClose, pending, clearPending, asOf, pa
             )}
           </div>
         ))}
-        {busy && <div className="flex items-center gap-2 text-sm text-slate"><span className="h-2 w-2 animate-pulse rounded-full bg-teal" />Querying live data…</div>}
+        {busy && (
+          <div className="space-y-1 text-[12.5px] text-slate">
+            {steps.map((s) => <div key={s} className="flex items-center gap-2"><span className="text-teal">✓</span>{s}</div>)}
+            <div className="flex items-center gap-2"><span className="h-2 w-2 animate-pulse rounded-full bg-teal" />{status || "Thinking…"}</div>
+          </div>
+        )}
         <div ref={end} />
       </div>
       <form onSubmit={(e) => { e.preventDefault(); send(input); }} className="border-t border-line p-3">

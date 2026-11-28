@@ -15,6 +15,7 @@ export default function Execution() {
         <div>
           <h1 className="text-xl font-semibold text-navy">Execution manager</h1>
           <p className="text-sm text-slate">Every change is saved to the database, logged, and immediately recomputes every chart, signal and Copilot answer.</p>
+          <p className="mt-1 rounded-md border border-amber/50 bg-amber/5 px-2 py-1 text-xs text-amber">Shared demo: edits are visible to every reviewer. ‘Restore original 2025 data’ (Data &amp; rules) resets.</p>
         </div>
         <div className="flex flex-wrap gap-1 rounded-lg bg-white p-1 border border-line">
           {TABS.map((t) => <button key={t} onClick={() => setTab(t)} className={`rounded-md px-3 py-1.5 text-sm ${tab === t ? "bg-navy text-white" : "text-slate hover:bg-tint"}`}>{t}</button>)}

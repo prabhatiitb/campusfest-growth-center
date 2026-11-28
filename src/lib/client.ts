@@ -26,7 +26,8 @@ export function useApi<T = any>(url: string | null) {
     finally { if (my === seq.current) setLoading(false); }
   }, [url]);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { const h = () => load(); window.addEventListener(EVT, h); return () => window.removeEventListener(EVT, h); }, [load]);
+  // refresh after any edit in this tab, and when the tab regains focus (shared demo: another reviewer may have edited)
+  useEffect(() => { const h = () => load(); window.addEventListener(EVT, h); window.addEventListener("focus", h); return () => { window.removeEventListener(EVT, h); window.removeEventListener("focus", h); }; }, [load]);
   return { data, error, loading, reload: load };
 }
 

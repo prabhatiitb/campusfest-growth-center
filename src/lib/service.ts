@@ -30,7 +30,7 @@ export async function overview(asOf?: string | null) {
     funnel: {
       spend: t.spend, identified_external: t.identified, identified_via_campaigns: t.identified - t.walk_in_identified, walk_in_identified: t.walk_in_identified,
       high_intent_leads: t.high_intent_leads, registrations: t.registrations, status_now: t.status,
-      visitors: t.visitors, walk_in_visitors: t.walk_in_visitors, verified_admissions: t.verified_admissions, visitors_by_day: t.visitors_by_day,
+      visitors: t.visitors, walk_in_visitors: t.walk_in_visitors, registered_visitors: t.visitors - t.walk_in_visitors, confirmed_visited: t.confirmed_visited, verified_admissions: t.verified_admissions, visitors_by_day: t.visitors_by_day,
     },
     rates: {
       identified_to_registered: round(t.identified_to_registered, 4), confirm_rate: round(t.confirm_rate, 4), show_up_rate: round(t.show_up_rate, 4),
@@ -56,7 +56,7 @@ export async function channelTable(asOf?: string | null, campaign_id?: string | 
 
 export async function ownerTable(asOf?: string | null) {
   const { snap } = await context(asOf);
-  return snap.owners.map((o) => ({ ...o, cost_per_visitor: round(o.cost_per_visitor, 0), cost_per_registration: round(o.cost_per_registration, 0) }));
+  return snap.owners.map((o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "number" ? round(v, 4) : v])));
 }
 
 export async function signals(asOf?: string | null, onlyAlerts = false) {
@@ -75,7 +75,7 @@ export async function plan(override?: Partial<PlanScenario>) {
   const ix = await loadIndex();
   const sc = { ...(await loadScenario()) } as PlanScenario;
   if (override) {
-    for (const k of ["allocation", "sponsor", "elasticity", "levers", "assumptions", "capacity"] as const) {
+    for (const k of ["allocation", "sponsor", "elasticity", "ops", "levers", "assumptions", "capacity"] as const) {
       if ((override as any)[k]) (sc as any)[k] = { ...(sc as any)[k], ...(override as any)[k] };
     }
   }
@@ -223,7 +223,7 @@ export async function updateThreshold(actor: string, id: string, patch: any) {
 export async function savePlan(actor: string, payload: any) {
   const cur = await loadScenario();
   const next = { ...cur };
-  for (const k of ["allocation", "sponsor", "elasticity", "levers", "assumptions", "capacity"]) if (payload[k]) next[k] = { ...cur[k], ...payload[k] };
+  for (const k of ["allocation", "sponsor", "elasticity", "ops", "levers", "assumptions", "capacity"]) if (payload[k]) next[k] = { ...cur[k], ...payload[k] };
   return write(actor, "update", "plan_scenario", "default", payload, async (qq) => {
     await qq(`UPDATE plan_scenario SET payload = $1::text::jsonb, updated_at = now() WHERE id = 'default'`, [JSON.stringify(next)]);
     return next;
@@ -256,6 +256,17 @@ export async function addStatusVersion(actor: string, registration_id: string, s
 
 export async function auditLog(limit = 50) {
   return q(`SELECT id, at::text AS at, actor, action, entity, entity_id, detail FROM audit_log ORDER BY id DESC LIMIT ${Math.min(limit, 200)}`);
+}
+
+/** Header badge: rows that differ from the original 2025 data, and audit entries since the last reset. */
+export async function meta() {
+  const [e] = await q(`SELECT
+    (SELECT count(*)::int FROM daily_marketing WHERE origin = 'app') + (SELECT count(*)::int FROM registration_history WHERE origin = 'app')
+      + (SELECT count(*)::int FROM campaigns WHERE origin = 'app') + (SELECT count(*)::int FROM targets WHERE origin = 'app') AS edited_rows,
+    (SELECT count(*)::int FROM audit_log WHERE id > COALESCE((SELECT max(id) FROM audit_log WHERE action = 'reset'), 0)) AS audit_since_reset,
+    (SELECT count(*)::int FROM audit_log) AS audit_total,
+    (SELECT value FROM app_meta WHERE key = 'data_version') AS data_version`);
+  return e;
 }
 
 export async function dataHealth() {

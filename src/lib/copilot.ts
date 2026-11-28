@@ -1,44 +1,56 @@
 import * as svc from "./service";
+import { aggregateOwners, engagementVsShowup } from "./engine";
 import fieldGuide from "../../data/seed/field_guide.json";
 
-// Primary model first, then fallbacks for 429/5xx "high demand" responses.
-const MODELS = () => [...new Set([process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])];
+// ---------------- Model and time budget ----------------
+// Fast Flash models first. Gemini 3.8 Flash rejects thinkingLevel "minimal", so it runs with "low".
+type ModelSpec = { id: string; thinking: string | null };
+const thinkingFor = (id: string) => (/3\.8|pro/.test(id) ? "low" : "minimal");
+export const MODELS = (): ModelSpec[] =>
+  [...new Set([process.env.GEMINI_MODEL || "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"])].map((id) => ({ id, thinking: thinkingFor(id) }));
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-const BUDGET_MS = 50000;   // stay under the 60 s function limit
-const PER_CALL_MS = 22000; // one slow model call must not consume the whole budget
+const budget = () => Number(process.env.COPILOT_BUDGET_MS) || 30000; // answer target (the function itself may run 300 s)
+const PER_CALL_MS = 12000;           // one slow model call must not eat the whole budget
+export const MAX_TOOL_ROUNDS = 3;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Busy extends Error {}
 const API = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
 
 export type ChatTurn = { role: "user" | "model"; text: string };
 export type TaskDraft = { title: string; description: string; owner_name: string | null; due_date: string | null; priority: string; campaign_id: string | null; bet: string | null; metric: string | null; rationale: string };
-export type ToolTrace = { name: string; args: any; ok: boolean; summary: string };
+export type ToolTrace = { name: string; args: any; ok: boolean; summary: string; ms?: number };
+export type CopilotEvent = { type: "status"; text: string } | { type: "tool"; name: string; label: string };
 
 const S = (type: string, description: string, extra: any = {}) => ({ type, description, ...extra });
 const DATE = S("STRING", "Snapshot date YYYY-MM-DD between 2025-01-15 and 2025-04-20 (end of day IST). Default: the date selected in the app.");
 
 export const TOOL_DECLARATIONS = [
-  { name: "get_overview", description: "Portfolio funnel as of a date: spend, identified external people, high-intent leads, registrations, status counts, verified visitors, walk-ins, rates, unit costs, active target version and progress, projection to event day, count of red/amber signals.",
-    parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
-  { name: "get_channel_metrics", description: "Per-campaign metrics as of a date (all 7 campaigns or one): spend, anonymous platform counts, identified, high-intent leads, registrations, status counts, visitors, cost per identified/high-intent lead/registration/confirmed/visitor, conversion rates, intent rate of confirmed, cancel rate, opt-out rate, form completion.",
-    parameters: S("OBJECT", "", { properties: { as_of: DATE, campaign_id: S("STRING", "Optional campaign id C01–C07") } }) },
-  { name: "get_owner_metrics", description: "Metrics aggregated by campaign owner as of a date.", parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
-  { name: "get_signals", description: "Evaluate every decision threshold (scale/change/stop rules) as of a date. Returns status green/amber/red/insufficient_data/not_measurable with value, sample size and the recommended action.",
-    parameters: S("OBJECT", "", { properties: { as_of: DATE, only_alerts: S("BOOLEAN", "Return only red and amber signals") } }) },
-  { name: "get_timeseries", description: "Daily or weekly cumulative series between two dates: spend, identified, high-intent leads, registrations, confirmed now, cancelled now, visitors, and per-period increments. Optional single campaign.",
-    parameters: S("OBJECT", "", { properties: { start: S("STRING", "YYYY-MM-DD"), end: S("STRING", "YYYY-MM-DD"), interval: S("STRING", "day or week", { enum: ["day", "week"] }), campaign_id: S("STRING", "Optional C01–C07") } }) },
-  { name: "simulate_plan", description: "Run the 2027 Mumbai plan model (calibrated on 2025 channel economics). Optionally override budget allocation per campaign id (INR), sponsor money per campaign, or levers. Returns Base and Stretch unique visitors, cost per visitor, capacity ceiling, per-channel results. Use for what-if questions.",
+  { name: "get_snapshot", description: "START HERE for almost every metric question — one call is usually enough. Returns, as of a date: funnel totals vs the active target; per-campaign metrics (spend, identified, high-intent leads, registered, confirmed, cancelled, visitors, ₹ per lead / registration / confirmed / visitor, intent rate, show-up, cancel rate); per-owner metrics with the same fields; active red/amber signals. exclude_campaign_ids recomputes the owner roll-up and campaign list without those campaigns.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE, exclude_campaign_ids: S("ARRAY", "Campaign ids to leave out, e.g. [\"C03\"]", { items: { type: "STRING" } }) } }) },
+  { name: "engagement_vs_showup", description: "For 'did X increase turnout / show-up?' questions. Among confirmed registrants on the date: show-up rate and sample size for people who had an interaction of the given type vs those who did not, plus whether exposure was randomised or had a holdout.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE, event_type: S("STRING", "Interaction type", { enum: ["nurture_email_sent", "nurture_email_opened", "nurture_email_clicked", "brochure_download", "event_question_submitted", "page_visit", "registration_start", "opted_out"] }), campaign_id: S("STRING", "Optional C01–C07") }, required: ["event_type"] }) },
+  { name: "simulate_plan", description: "What-if on the 2027 Mumbai plan model (calibrated on 2025 channel economics). To shift money between channels pass `moves` (e.g. ₹20,000 from C02 Paid Social to C05 Student Referrals); they are applied to the saved plan. Returns before vs after for Base and Stretch (unique visitors, ₹/visitor marketing-only and all-in incl. sponsor + ₹25k B4/B5 ops) and the changed channels. Nothing is saved.",
     parameters: S("OBJECT", "", { properties: {
-      allocation: S("OBJECT", "Map campaign_id → INR marketing budget, e.g. {\"C02\": 10000, \"C05\": 77000}"),
-      sponsor: S("OBJECT", "Map campaign_id → INR sponsor co-funding"),
+      moves: S("ARRAY", "Budget shifts applied to the saved plan", { items: { type: "OBJECT", properties: { from_campaign_id: { type: "STRING" }, to_campaign_id: { type: "STRING" }, amount_inr: { type: "NUMBER" } }, required: ["from_campaign_id", "to_campaign_id", "amount_inr"] } }),
+      allocation: S("OBJECT", "Absolute INR marketing budget per campaign id (overrides the saved plan for those ids)"),
+      sponsor: S("OBJECT", "Absolute INR sponsor co-funding per campaign id"),
       levers: S("OBJECT", "Optional: reg_floor, showup_floor, squad_rate, walkin_rate_stretch (0–1)") } }) },
+  { name: "get_overview", description: "Portfolio funnel detail as of a date incl. anonymous platform counts, visitors by day, projection method. Prefer get_snapshot.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
+  { name: "get_channel_metrics", description: "Full per-campaign metric detail (platform counts, form completion, opt-outs). Prefer get_snapshot.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE, campaign_id: S("STRING", "Optional campaign id C01–C07") } }) },
+  { name: "get_owner_metrics", description: "Per-owner metric detail. Prefer get_snapshot.", parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
+  { name: "get_signals", description: "Every decision threshold (scale/change/stop) as of a date with value, sample size and recommended action.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE, only_alerts: S("BOOLEAN", "Return only red and amber signals") } }) },
+  { name: "get_timeseries", description: "Daily or weekly cumulative series between two dates (spend, identified, high-intent leads, registrations, confirmed, cancelled, visitors, per-period increments). Use for trend / 'when did it change' questions.",
+    parameters: S("OBJECT", "", { properties: { start: S("STRING", "YYYY-MM-DD"), end: S("STRING", "YYYY-MM-DD"), interval: S("STRING", "day or week", { enum: ["day", "week"] }), campaign_id: S("STRING", "Optional C01–C07") } }) },
   { name: "list_tasks", description: "List execution tasks (owner, due date, status, linked bet/metric/campaign).", parameters: S("OBJECT", "", { properties: { status: S("STRING", "todo | in_progress | blocked | done"), owner_name: S("STRING", "Owner name") } }) },
   { name: "list_campaigns", description: "Campaign setup: id, name, channel, owner, status, audience, objective, planned dates.", parameters: S("OBJECT", "", { properties: {} }) },
-  { name: "recent_changes", description: "Audit log of recent edits made in the app (who changed what, when). Use when asked what changed or why numbers moved.", parameters: S("OBJECT", "", { properties: { limit: S("INTEGER", "Max rows (default 20)") } }) },
-  { name: "run_readonly_sql", description: "Run ONE read-only SELECT on the de-duplicated Postgres views for questions the other tools cannot answer. Views: v_daily_marketing(activity_date, campaign_id, impressions, clicks, reported_reach, landing_page_sessions, registration_starts, marketing_spend_inr), v_people_external(person_id, person_name, first_seen_at, first_touch_source, first_campaign_id, owner_id), people(person_type …), v_interactions(person_id, campaign_id, occurred_at, event_type, detail), v_registrations(registration_id, person_id, campaign_id, registered_at), v_registration_history(history_id, registration_id, status, effective_at), registration_status_as_of(ts timestamptz) → (registration_id, person_id, campaign_id, status, effective_at), v_checkins(event_id, person_id, registration_id, occurred_at, result, verification, source), v_verified_admissions (admitted+verified external check-ins), campaigns, targets, tasks, thresholds. Timestamps are timestamptz in IST (+05:30). Always filter people by person_type='external' (or use v_people_external) and count DISTINCT person_id. Max 200 rows.",
+  { name: "recent_changes", description: "Audit log of recent edits in the app (who changed what, when). Use when asked what changed or why numbers moved.", parameters: S("OBJECT", "", { properties: { limit: S("INTEGER", "Max rows (default 20)") } }) },
+  { name: "run_readonly_sql", description: "Run ONE read-only SELECT on the de-duplicated Postgres views, only when no other tool fits. Views: v_daily_marketing(activity_date, campaign_id, impressions, clicks, reported_reach, landing_page_sessions, registration_starts, marketing_spend_inr), v_people_external(person_id, person_name, first_seen_at, first_touch_source, first_campaign_id, owner_id), v_interactions(person_id, campaign_id, occurred_at, event_type, detail), v_registrations(registration_id, person_id, campaign_id, registered_at), v_registration_history(history_id, registration_id, status, effective_at), registration_status_as_of(ts timestamptz) → (registration_id, person_id, campaign_id, status, effective_at), v_checkins(event_id, person_id, registration_id, occurred_at, result, verification, source), v_verified_admissions, campaigns, targets, tasks, thresholds. Timestamps are timestamptz (IST +05:30). Count DISTINCT person_id, external people only. Max 200 rows.",
     parameters: S("OBJECT", "", { properties: { sql: S("STRING", "A single SELECT or WITH query") }, required: ["sql"] }) },
-  { name: "get_data_dictionary", description: "Field guide for every source table and field, plus data-quality rules and what the dataset does NOT contain. Use before saying something is or isn't in the data.", parameters: S("OBJECT", "", { properties: {} }) },
-  { name: "draft_task", description: "Draft (NOT create) an execution task for the user to confirm in the UI. Use when the user asks to create/assign/schedule an action. The task is only saved if the user clicks Confirm.",
+  { name: "get_data_dictionary", description: "Field guide for every source table and field, plus data-quality rules.", parameters: S("OBJECT", "", { properties: {} }) },
+  { name: "draft_task", description: "Draft (NOT create) an execution task for the user to confirm in the UI. Use when the user asks to create/assign/schedule an action. Saved only if the user clicks Confirm.",
     parameters: S("OBJECT", "", { properties: {
       title: S("STRING", "Short imperative title"), description: S("STRING", "What to do and the evidence behind it, with numbers"),
       owner_name: S("STRING", "Owner, e.g. the campaign owner"), due_date: S("STRING", "YYYY-MM-DD"), priority: S("STRING", "low | medium | high", { enum: ["low", "medium", "high"] }),
@@ -46,54 +58,154 @@ export const TOOL_DECLARATIONS = [
       rationale: S("STRING", "One-line why") }, required: ["title", "description"] }) },
 ];
 
-const NOT_IN_DATA = [
-  "bank receipts / cash actually collected / ticket revenue (the attendee dataset has marketing spend only; sponsor values are not proof of bank receipt and are not loaded here)",
-  "social-media content metrics (watch time, followers, likes, shares, reel views)",
-  "attendee demographics (age, gender, college, year, city/locality)",
-  "causal/incremental impact of any campaign (attribution is observational; no holdout existed in 2025)",
-  "unique people from platform reach/impressions/clicks/sessions (anonymous counts)",
-  "competitor festivals, Mumbai market facts, weather, prices — these were researched for the strategy deck, not stored in app data",
-  "ticket prices, on-site spending, satisfaction/NPS, dwell time or exits (only entry scans exist)",
-];
+const TOOL_LABEL: Record<string, string> = {
+  get_snapshot: "Reading funnel, channel and owner metrics…", engagement_vs_showup: "Comparing show-up for engaged vs not-engaged registrants…",
+  simulate_plan: "Running the 2027 plan model…", get_overview: "Reading the funnel overview…", get_channel_metrics: "Reading channel metrics…",
+  get_owner_metrics: "Reading owner metrics…", get_signals: "Checking thresholds…", get_timeseries: "Reading the time series…", list_tasks: "Reading tasks…",
+  list_campaigns: "Reading campaign setup…", recent_changes: "Reading the audit trail…", run_readonly_sql: "Running a read-only SQL query…",
+  get_data_dictionary: "Reading the field guide…", draft_task: "Drafting a task for you to confirm…",
+};
+
+// What the data does and does not contain. Questions about the "missing" list are refused without tool calls.
+export const DATA_SCOPE = {
+  available: "per-day marketing spend and anonymous platform counts per campaign; people (external/internal, first-touch campaign, first-seen time); interactions (page visits, brochure downloads, questions, registration starts, nurture emails sent/opened/clicked, opt-outs); registrations with full status history; gate check-ins (result, verification, time); targets; campaign owners; app tasks, thresholds and the 2027 plan",
+  missing: [
+    ["college / institution of a person", "visitors or registrations by campaign (College Partnerships and Campus Ambassadors are campaigns, not colleges)"],
+    ["age, gender or year of study", "visitors by campaign or by first-touch source"],
+    ["city / locality / home location", "visitors by campaign"],
+    ["bank receipts, cash collected, ticket revenue", "marketing spend by campaign and date"],
+    ["reel / video watch time, followers, likes, shares", "impressions, clicks and landing sessions by campaign (anonymous counts)"],
+    ["ad creative, copy or which creative ran", "spend, clicks and high-intent leads by campaign and date"],
+    ["individual sponsor cash for attendee growth (no sponsor ledger is loaded)", "the 2027 plan's assumed sponsor co-funding in the planner"],
+    ["satisfaction, NPS, dwell time, exits, on-site spending", "verified admissions and visitors by day"],
+    ["competitor festivals, weather, market facts", "the 2025 funnel by campaign"],
+  ] as [string, string][],
+};
 
 export function systemPrompt(ctx: { as_of: string; page: string }) {
-  return `You are the Growth Copilot inside "CampusFest Growth Center", the command centre for an attendee-growth campaign.
-DATA: the app holds the CampusFest 2025 attendee dataset (fictional; history 15 Jan–20 Apr 2025; event 12–13 Apr 2025, Asia/Kolkata, INR) plus app tables (tasks, thresholds, 2027 plan scenario). Users can EDIT data in the app, so never rely on memory of numbers — always call a tool for every figure you state, in this turn.
-The user is viewing the "${ctx.page}" page with the snapshot date ${ctx.as_of}. Use that date unless the user names another. A date means end of that day IST; never use records after it.
+  return `You are the Growth Copilot inside "CampusFest Growth Center" (attendee growth). Data: CampusFest 2025 attendee dataset (fictional; 15 Jan–20 Apr 2025; event 12–13 Apr 2025; IST; INR) plus app tables (tasks, thresholds, 2027 plan). Users edit data in the app, so take every number from a tool result in THIS turn.
+User is on "${ctx.page}", app date ${ctx.as_of}. DATE RULE: use ${ctx.as_of} unless the user names a date; if an earlier user turn in this chat named a date, keep using it for follow-ups until they change it. A date = end of that day IST.
 
-DEFINITIONS (already applied inside the tools): duplicates removed by stable IDs; people counted by person_id; only external people count; visitor = external person with ≥1 admitted+verified check-in; walk-ins count as visitors; status = latest version on/before the date; high-intent lead = identified external person (credited to first campaign) who downloaded the brochure or asked a question. Campaigns: C01 Campus Ambassadors, C02 Paid Social, C03 Creator Partners, C04 College Partnerships, C05 Student Referrals, C06 Organic Search, C07 Community Groups.
-STRATEGY CONTEXT: 2027 Mumbai plan — Base ≈3,150 and Stretch ≈4,700 unique verified visitors on ₹3L (+₹1L sponsor in Stretch). Bets: B1 College Contingents + Campus Captains, B2 Squad Pass referral loop, B3 sponsor-funded campus activations, B4 show-up engineering, B5 fest-day conversion. Spend gate: ≤₹150 per extra visitor; channel stop line: >₹200 per high-intent lead for 2 weekly reads with ≥50 leads.
+DATA SCOPE. Available: ${DATA_SCOPE.available}.
+NOT in the data: ${DATA_SCOPE.missing.map(([m]) => m).join("; ")}.
+If a question needs a field that is not in the data, reply IMMEDIATELY WITHOUT calling any tool: "The data can't answer that: there is no <field> field." then one line suggesting the closest answerable question. Closest alternatives: ${DATA_SCOPE.missing.map(([m, a]) => `${m.split(/[,(/]/)[0].trim()} → ${a}`).join("; ")}.
 
-HOW TO ANSWER
-1. Call tools first; compute only from tool results. For comparisons, rankings or "why" questions, pull channel metrics and/or signals and timeseries. Use run_readonly_sql only when no other tool fits.
-2. Lead with the direct answer in 1–2 sentences, then the supporting numbers (cite the tool/table and the date, e.g. "(get_channel_metrics, as of 2025-02-15)"). Keep it under ~180 words unless asked for detail. Use ₹ with Indian digit grouping.
-3. Separate EVIDENCE (what the data shows) from ASSUMPTIONS/INTERPRETATION (label them). Correlation is not causation — say so when relevant.
-4. Diagnose with funnel logic: which stage moved (identified → high-intent → registered → confirmed → visited), which channel/owner drove it, and over which period.
-5. Recommendations: give 1–3 concrete actions tied to the thresholds (scale/change/stop) with the number that triggers them. Offer to create a task. When the user asks to create/assign a task, call draft_task (it does NOT save anything) and tell the user to press Confirm on the card below. Never claim a task was created — only the user's Confirm creates it.
-6. Small samples: if a metric has fewer than 50 underlying people/leads, say the sample is too small to call.
-7. Before the event date, show-up and cost per visitor do not exist yet — use the intent rate and projection instead and say so.
-8. UNSUPPORTED QUESTIONS: if the data cannot answer, say clearly "The data in this app can't answer that" and explain what is missing, then offer the closest supported metric. Never invent numbers, never estimate from general knowledge. Not in the data: ${NOT_IN_DATA.join("; ")}.
-9. Follow-ups refer to the earlier conversation; reuse its context (campaign, date, metric) but re-query the numbers.
-10. Plain text only, short bullets allowed, no markdown tables, no code blocks unless showing SQL the user asked for.`;
+CAUSAL QUESTIONS ("did X increase / cause / drive Y?"): call engagement_vs_showup (or get_snapshot for channels). Report the observed comparison with both rates and sample sizes (e.g. 77.2% of n=626 vs 76.9% of n=1,874), state whether there was randomisation or a holdout (2025 had neither), and never claim causation without one. Say what test would answer it (e.g. a randomised holdout in 2027).
+
+TOOLS: get_snapshot answers most questions in one call (campaign and owner tables carry spend, counts and unit costs). For a what-if on the 2027 plan, call simulate_plan with moves. If you need several tools, request them in the SAME turn (parallel). At most ${MAX_TOOL_ROUNDS} tool rounds.
+Definitions (applied in tools): duplicates removed by stable IDs; external people only; visitor = ≥1 admitted + verified check-in; walk-ins = visitors with no registration; show-up = confirmed registrants who visited ÷ confirmed; status = latest version on/before the date; high-intent lead = identified person who downloaded the brochure or asked a question, credited to their first campaign. Before 12 Apr 2025 show-up and ₹/visitor do not exist yet — say so and use intent rate / projection.
+Campaigns: C01 Campus Ambassadors, C02 Paid Social, C03 Creator Partners, C04 College Partnerships, C05 Student Referrals, C06 Organic Search, C07 Community Groups. 2027 plan: ₹3L marketing reallocated (Base) + ₹1L sponsor and ₹25k B4/B5 ops (Stretch); bets B1–B5; spend gate ≤₹150 per extra visitor; stop line >₹200 per high-intent lead.
+
+ANSWER FORMAT: first line = the direct answer with the arithmetic (e.g. "Nisha Rao: ₹75,000 ÷ 475 confirmed = ₹158"). Then ≤4 short bullets of supporting numbers, ending with "(source: <tool>, as of <date>)". Whole rupees with Indian grouping (₹1,07,000); rates to 1 decimal (77.0%). Under ~120 words. Label interpretation as such. Flag samples under 50. For an action request, call draft_task and tell the user to press Confirm — never say a task was created. Plain text, no tables.`;
+}
+
+// ---------------- Tool output shaping: whole ₹, rates as % with 1 decimal ----------------
+const CUR_KEY = /(spend|cost|budget|inr|sponsor|money|allocation|^ops)/i;
+const RATE_KEY = /(_rate|_rate_confirmed|completion|identified_to_registered|_share)$/i;
+const r0 = (v: number) => Math.round(v), r1 = (v: number) => Math.round(v * 10) / 10;
+export function forModel(v: any, key = "", parent = ""): any {
+  if (Array.isArray(v)) return v.map((x) => forModel(x, key, parent));
+  if (v && typeof v === "object") {
+    const out: any = {};
+    const ratioUnit = v.unit === "ratio";
+    for (const [k, x] of Object.entries(v)) {
+      if (typeof x === "number" && ((RATE_KEY.test(k) && Math.abs(x) <= 1.5) || parent === "vs_target" || (ratioUnit && k === "value"))) { out[`${k}_pct`] = r1(x * 100); continue; }
+      out[k] = forModel(x, k, key);
+    }
+    return out;
+  }
+  if (typeof v === "number") return CUR_KEY.test(key) || CUR_KEY.test(parent) ? r0(v) : Number.isInteger(v) ? v : Math.round(v * 100) / 100;
+  return v;
+}
+
+const metricRow = (c: any) => ({
+  spend_inr: r0(c.spend), identified: c.identified, high_intent_leads: c.high_intent_leads, registered: c.registrations, confirmed: c.status.confirmed,
+  cancelled: c.status.cancelled, visitors: c.visitors, confirmed_who_visited: c.confirmed_visited,
+  cost_per_high_intent_lead_inr: c.cost_per_high_intent_lead === null ? null : r0(c.cost_per_high_intent_lead),
+  cost_per_registration_inr: c.cost_per_registration === null ? null : r0(c.cost_per_registration),
+  cost_per_confirmed_inr: c.cost_per_confirmed === null ? null : r0(c.cost_per_confirmed),
+  cost_per_visitor_inr: c.cost_per_visitor === null ? null : r0(c.cost_per_visitor),
+  intent_rate_pct: c.intent_rate_confirmed === null ? null : r1(c.intent_rate_confirmed * 100),
+  show_up_pct: c.show_up_rate === null ? null : r1(c.show_up_rate * 100),
+  cancel_rate_pct: c.cancel_rate === null ? null : r1(c.cancel_rate * 100),
+});
+
+export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
+  const { snap, proj, signals } = await svc.context(asOfIn);
+  const t = snap.totals, tg = snap.target, post = snap.phase !== "pre_event";
+  const ex = exclude.map((x) => String(x).toUpperCase());
+  const owners = ex.length ? aggregateOwners(snap.campaigns as any, post, ex) : snap.owners;
+  const counts: Record<string, number> = { red: 0, amber: 0, green: 0, insufficient_data: 0 };
+  for (const s of signals) if (s.status in counts) counts[s.status]++;
+  const pctOf = (a: number, b: number | undefined) => (b ? r1((100 * a) / b) : null);
+  return {
+    as_of: snap.as_of, phase: snap.phase, days_until_event: snap.days_until_event,
+    active_target: tg && { version: tg.version, identified_goal: tg.identified_goal, registration_goal: tg.registration_goal, visitors_goal: tg.visitors_goal, budget_inr: tg.budget },
+    funnel_totals: {
+      ...metricRow(t), walk_in_visitors: t.walk_in_visitors, registered_visitors: t.visitors - t.walk_in_visitors, verified_admissions: t.verified_admissions,
+      progress_vs_target_pct: tg && { identified: pctOf(t.identified, tg.identified_goal), registrations: pctOf(t.registrations, tg.registration_goal), visitors: pctOf(t.visitors, tg.visitors_goal), budget_used: pctOf(t.spend, tg.budget) },
+      projected_visitors_on_event_day: post ? null : proj.projected_visitors,
+    },
+    campaigns: snap.campaigns.filter((c) => !ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, channel: c.channel, owner: c.owner_name, ...metricRow(c) })),
+    owners: owners.map((o: any) => ({ owner: o.owner_name, campaigns: o.campaigns, ...metricRow(o) })),
+    excluded_campaign_ids: ex,
+    signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })) },
+    notes: [
+      "funnel_totals cover all campaigns plus walk-ins; visitors include walk-ins; show_up_pct = confirmed_who_visited ÷ confirmed (walk-ins excluded).",
+      "campaign visitors = registered people credited to the campaign with a verified admission; ₹/visitor = spend ÷ those visitors.",
+      post ? "Event has happened: show-up and ₹/visitor are actuals." : "Before the event (12 Apr 2025): show-up and ₹/visitor are null; use intent_rate_pct and projected visitors.",
+    ],
+  };
+}
+
+async function simulate(args: any) {
+  const p0 = await svc.plan();
+  const alloc = { ...p0.scenario.allocation, ...(args?.allocation || {}) } as Record<string, number>;
+  const moves = Array.isArray(args?.moves) ? args.moves : [];
+  for (const mv of moves) {
+    const f = String(mv.from_campaign_id || "").toUpperCase(), to = String(mv.to_campaign_id || "").toUpperCase(), amt = Math.round(Number(mv.amount_inr) || 0);
+    if (!(f in alloc) || !(to in alloc)) throw new Error(`Unknown campaign in move ${f} → ${to}`);
+    if (amt <= 0) throw new Error("amount_inr must be positive");
+    if (alloc[f] < amt) throw new Error(`${f} only has ₹${alloc[f]} allocated`);
+    alloc[f] -= amt; alloc[to] += amt;
+  }
+  const p1 = await svc.plan({ allocation: alloc, sponsor: args?.sponsor, levers: args?.levers } as any);
+  const pick = (p: any) => ({ unique_visitors: p.unique_visitors, marketing_spend_inr: p.marketing_spend, sponsor_inr: p.sponsor_money, ops_inr: p.ops_cost, cost_per_visitor_marketing_inr: p.cost_per_visitor, cost_per_visitor_all_in_inr: p.cost_per_visitor_all_in });
+  const changed = p1.channels.filter((c: any) => c.spend !== (p0.scenario.allocation as any)[c.campaign_id] || args?.sponsor || args?.levers);
+  return {
+    moves_applied: moves, saved_plan_unchanged: true,
+    before: { base: pick(p0.base), stretch: pick(p0.stretch) }, after: { base: pick(p1.base), stretch: pick(p1.stretch) },
+    delta_visitors: { base: p1.base.unique_visitors - p0.base.unique_visitors, stretch: p1.stretch.unique_visitors - p0.stretch.unique_visitors },
+    changed_channels: changed.map((c: any) => { const b = p0.channels.find((x: any) => x.campaign_id === c.campaign_id)!; return { campaign_id: c.campaign_id, campaign: c.campaign_name, budget_before_inr: b.spend, budget_after_inr: c.spend, base_visitors_before: Math.round(b.visitors), base_visitors_after: Math.round(c.visitors), stretch_visitors_before: Math.round(b.stretch_visitors), stretch_visitors_after: Math.round(c.stretch_visitors) }; }),
+    capacity_ceiling: p1.capacity_ceiling, over_capacity: p1.over_capacity,
+    gate_note: "Spend gate: an extra visitor should cost ≤₹150. Model assumption [A]: diminishing returns per channel (elasticity 0.85 peer, 0.6 paid, 0.5 organic).",
+  };
 }
 
 async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: TaskDraft[]): Promise<any> {
   const asOf = args?.as_of || ctx.as_of;
   switch (name) {
-    case "get_overview": return svc.overview(asOf);
-    case "get_channel_metrics": return svc.channelTable(asOf, args?.campaign_id);
-    case "get_owner_metrics": return svc.ownerTable(asOf);
-    case "get_signals": return svc.signals(asOf, !!args?.only_alerts);
+    case "get_snapshot": return getSnapshot(asOf, Array.isArray(args?.exclude_campaign_ids) ? args.exclude_campaign_ids : []);
+    case "engagement_vs_showup": {
+      const { ix, asOf: d } = await svc.context(asOf);
+      const r = engagementVsShowup(ix, d, String(args?.event_type || "nurture_email_sent"), args?.campaign_id || undefined);
+      const fmtB = (b: any) => ({ n: b.n, visited: b.visited, show_up_pct: b.show_up_rate === null ? null : r1(b.show_up_rate * 100) });
+      return { ...r, exposed: fmtB(r.exposed), not_exposed: fmtB(r.not_exposed), difference_pts: r.difference_pts === null ? null : r1(r.difference_pts) };
+    }
+    case "simulate_plan": return simulate(args);
+    case "get_overview": return forModel(await svc.overview(asOf));
+    case "get_channel_metrics": return forModel(await svc.channelTable(asOf, args?.campaign_id));
+    case "get_owner_metrics": return forModel(await svc.ownerTable(asOf));
+    case "get_signals": return forModel(await svc.signals(asOf, !!args?.only_alerts));
     case "get_timeseries": {
       const s = await svc.timeseries({ start: args?.start, end: args?.end || ctx.as_of, interval: args?.interval, campaign_id: args?.campaign_id });
-      return s.length > 120 ? s.filter((_, i) => i % Math.ceil(s.length / 120) === 0) : s;
+      return forModel(s.length > 120 ? s.filter((_, i) => i % Math.ceil(s.length / 120) === 0) : s);
     }
-    case "simulate_plan": { const p = await svc.plan({ allocation: args?.allocation, sponsor: args?.sponsor, levers: args?.levers } as any); return { base: p.base, stretch: p.stretch, baseline_2025: p.baseline_2025, capacity_ceiling: p.capacity_ceiling, over_capacity: p.over_capacity, scenario_used: { allocation: p.scenario.allocation, sponsor: p.scenario.sponsor }, channels: p.channels }; }
     case "list_tasks": return svc.listTasks({ status: args?.status, owner_name: args?.owner_name });
     case "list_campaigns": return svc.listCampaigns();
     case "recent_changes": return svc.auditLog(Math.min(Number(args?.limit) || 20, 50));
-    case "run_readonly_sql": return svc.readonlySql(args?.sql);
-    case "get_data_dictionary": return { fields: fieldGuide, not_in_dataset: NOT_IN_DATA, rules: (await svc.dataHealth()).rules };
+    case "run_readonly_sql": return forModel(await svc.readonlySql(args?.sql));
+    case "get_data_dictionary": return { fields: fieldGuide, not_in_dataset: DATA_SCOPE.missing.map(([m]) => m), rules: (await svc.dataHealth()).rules };
     case "draft_task": {
       const d: TaskDraft = { title: String(args?.title || "").slice(0, 200), description: String(args?.description || ""), owner_name: args?.owner_name || null,
         due_date: /^\d{4}-\d{2}-\d{2}$/.test(args?.due_date || "") ? args.due_date : null, priority: ["low", "medium", "high"].includes(args?.priority) ? args.priority : "medium",
@@ -106,83 +218,118 @@ async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: 
   }
 }
 
+const dedupe = (d: TaskDraft[]) => d.filter((x, i) => d.findIndex((y) => y.title === x.title) === i);
 const summarize = (v: any) => { const s = JSON.stringify(v); return s.length > 140 ? s.slice(0, 140) + "…" : s; };
+const inrS = (v: number | null) => (v === null || v === undefined ? "—" : "₹" + Math.round(v).toLocaleString("en-IN"));
 
-export async function chat(history: ChatTurn[], message: string, ctx: { as_of: string; page: string }) {
+// Deterministic answer when Gemini cannot finish: the key figures for the date, clearly labelled, never a bare timeout.
+async function fallbackAnswer(reason: string, gathered: { name: string; result: any }[], ctx: { as_of: string }) {
+  let snap = gathered.find((g) => g.name === "get_snapshot")?.result;
+  if (!snap) { try { snap = await getSnapshot(ctx.as_of); } catch { snap = null; } }
+  const lines = [`Gemini didn't finish in time (${reason}), so here are the figures I pulled without interpretation.`];
+  const other = gathered.filter((g) => g.name !== "get_snapshot");
+  for (const g of other) {
+    if (g.name === "engagement_vs_showup") lines.push(`- ${g.result.event_type}: ${g.result.exposed.show_up_pct}% show-up (n=${g.result.exposed.n}) vs ${g.result.not_exposed.show_up_pct}% (n=${g.result.not_exposed.n}); not randomised, no holdout — no causal claim.`);
+    else if (g.name === "simulate_plan") lines.push(`- Plan what-if: Base ${g.result.before.base.unique_visitors} → ${g.result.after.base.unique_visitors}, Stretch ${g.result.before.stretch.unique_visitors} → ${g.result.after.stretch.unique_visitors} visitors.`);
+    else lines.push(`- ${g.name}: ${summarize(g.result)}`);
+  }
+  if (snap) {
+    const f = snap.funnel_totals;
+    lines.push(`- As of ${snap.as_of}: spend ${inrS(f.spend_inr)}, ${f.registered.toLocaleString("en-IN")} registered, ${f.confirmed.toLocaleString("en-IN")} confirmed, ${f.visitors.toLocaleString("en-IN")} visitors${f.show_up_pct !== null ? `, show-up ${f.show_up_pct}%` : ""}.`);
+    for (const o of snap.owners) lines.push(`- ${o.owner}: ${inrS(o.spend_inr)} spend, ${o.confirmed} confirmed (${inrS(o.cost_per_confirmed_inr)}/confirmed)${o.cost_per_visitor_inr !== null ? `, ${inrS(o.cost_per_visitor_inr)}/visitor` : ""}.`);
+  }
+  lines.push("Missing: the model's reading of your exact question. Ask again for a full answer — the data above is current. (source: get_snapshot, as of " + ctx.as_of + ")");
+  return lines.join("\n");
+}
+
+export async function chat(history: ChatTurn[], message: string, ctx: { as_of: string; page: string }, onEvent?: (e: CopilotEvent) => void) {
   const key = process.env.GEMINI_API_KEY;
   const drafts: TaskDraft[] = []; const trace: ToolTrace[] = [];
-  if (!key) {
-    return { text: "The Copilot isn't connected yet: add GEMINI_API_KEY in the deployment settings (Vercel → Settings → Environment Variables) and redeploy. Everything else in the app works without it.", drafts, trace, model: null };
-  }
-  const base: any[] = history.slice(-12).map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
+  const emit = (e: CopilotEvent) => { try { onEvent?.(e); } catch {} };
+  if (!key) return { text: "The Copilot isn't connected yet: add GEMINI_API_KEY in the deployment settings (Vercel → Settings → Environment Variables) and redeploy. Everything else in the app works without it.", drafts, trace, model: null };
+  const base: any[] = history.slice(-10).map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
   base.push({ role: "user", parts: [{ text: message }] });
   const started = Date.now();
   const elapsed = () => Date.now() - started;
-  let lowThinking = true; // Gemini 3.x: keep reasoning short so multi-tool answers fit the serverless time limit
-  const body = (c: any[], mustAnswer: boolean) => ({
-    systemInstruction: { parts: [{ text: systemPrompt(ctx) + (mustAnswer ? "\n\nTIME LIMIT REACHED: answer now from the tool results you already have; do not call more tools." : "") }] },
+  const BUDGET_MS = budget(), FALLBACK_AT = 0.8 * BUDGET_MS; // past 80%: no more tools, answer from what was gathered
+  const gathered: { name: string; args: any; result: any }[] = [];
+
+  const body = (spec: ModelSpec, c: any[], mustAnswer: boolean) => ({
+    systemInstruction: { parts: [{ text: systemPrompt(ctx) + (mustAnswer ? "\n\nANSWER NOW from the tool results above; do not call tools. If something you needed is missing, say what is missing." : "") }] },
     contents: c,
     tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
     toolConfig: { functionCallingConfig: { mode: mustAnswer ? "NONE" : "AUTO" } },
-    ...(lowThinking ? { generationConfig: { thinkingConfig: { thinkingLevel: "low" } } } : {}),
+    generationConfig: { temperature: 0.2, ...(spec.thinking ? { thinkingConfig: { thinkingLevel: spec.thinking } } : {}) },
   });
-  const call = async (model: string, c: any[], mustAnswer: boolean) => {
+  const call = async (spec: ModelSpec, c: any[], mustAnswer: boolean, hardStop: number) => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const remaining = BUDGET_MS - elapsed();
-      if (remaining < 4000) throw new Busy("time budget exhausted");
-      const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), Math.min(PER_CALL_MS, remaining - 1500));
+      const remaining = hardStop - elapsed();
+      if (remaining < 2500) throw new Busy("time budget used");
+      const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), Math.min(PER_CALL_MS, remaining - 500));
       let res: Response;
-      try { res = await fetch(`${API(model)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(c, mustAnswer)), signal: ac.signal }); }
-      catch (e: any) { clearTimeout(timer); if (e?.name === "AbortError") throw new Busy(`${model} timed out`); throw e; }
+      try { res = await fetch(`${API(spec.id)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(spec, c, mustAnswer)), signal: ac.signal }); }
+      catch (e: any) { clearTimeout(timer); if (e?.name === "AbortError") throw new Busy(`${spec.id} timed out`); throw new Busy(`${spec.id} network error`); }
       clearTimeout(timer);
       if (res.ok) return res.json();
       const t = await res.text();
-      if (res.status === 400 && lowThinking && /thinking/i.test(t)) { lowThinking = false; continue; } // model without thinking levels
-      if (RETRYABLE.has(res.status)) { if (attempt === 0 && elapsed() < 20000) { await sleep(1000); continue; } throw new Busy(`${model} ${res.status}`); }
-      if (res.status === 404) throw new Busy(`${model} not available`); // try the next model
+      if (res.status === 400 && spec.thinking && /thinking/i.test(t)) { spec.thinking = spec.thinking === "minimal" ? "low" : null; attempt--; continue; } // level not supported → step up / drop
+      if (RETRYABLE.has(res.status)) { if (attempt === 0) { emit({ type: "status", text: `Gemini busy (${res.status}) — retrying…` }); await sleep(800); continue; } throw new Busy(`${spec.id} ${res.status}`); }
+      if (res.status === 404) throw new Busy(`${spec.id} not available`);
       if (res.status === 400 && /API key/i.test(t)) throw new Error("Gemini rejected the API key — check GEMINI_API_KEY in the deployment settings.");
       throw new Error(`Gemini API ${res.status}: ${t.slice(0, 200)}`);
     }
-    throw new Busy(model);
+    throw new Busy(spec.id);
   };
+  const textOf = (content: any) => content.parts.filter((p: any) => typeof p.text === "string" && !p.thought).map((p: any) => p.text).join("").trim();
+  // a new model cannot reuse another model's thought signatures, so it gets the gathered results as text
+  const handoff = () => {
+    const c = base.map((x) => ({ ...x, parts: [...x.parts] }));
+    if (gathered.length) c[c.length - 1].parts.push({ text: `\n\n[Tool results already gathered this turn — use them, do not re-request]\n${JSON.stringify(gathered.map((g) => ({ tool: g.name, args: g.args, result: g.result })))}` });
+    return c;
+  };
+
   const busy: string[] = [];
-  for (const model of MODELS()) {
-    // each model gets a clean run (tool results are cheap to recompute; thought signatures are model-specific)
-    const contents = [...base]; drafts.length = 0; trace.length = 0;
+  let rounds = 0;
+  emit({ type: "status", text: "Thinking…" });
+  for (const spec of MODELS()) {
+    const contents = handoff();
     try {
-      for (let step = 0; step < 8; step++) {
-        const mustAnswer = step >= 5 || elapsed() > 33000;
-        const j = await call(model, contents, mustAnswer);
+      while (true) {
+        const late = elapsed() > FALLBACK_AT;
+        const mustAnswer = rounds >= MAX_TOOL_ROUNDS || late;
+        const j = await call(spec, contents, mustAnswer, late ? BUDGET_MS + 6000 : BUDGET_MS);
         const content = j.candidates?.[0]?.content;
-        if (!content?.parts?.length) return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model };
+        if (!content?.parts?.length) { if (mustAnswer) throw new Busy("empty answer"); return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model: spec.id, ms: elapsed() }; }
         const calls = content.parts.filter((p: any) => p.functionCall);
-        if (!calls.length) {
-          const text = content.parts.filter((p: any) => typeof p.text === "string" && !p.thought).map((p: any) => p.text).join("").trim();
-          return { text: text || "(no answer)", drafts, trace, model };
-        }
-        contents.push(content); // keep the model turn verbatim (includes thought signatures required for multi-step tool use)
+        if (!calls.length || mustAnswer) return { text: textOf(content) || "(no answer)", drafts: dedupe(drafts), trace, model: spec.id, ms: elapsed(), rounds };
+        rounds++;
+        contents.push(content); // keep the model turn verbatim (thought signatures)
         const responses = await Promise.all(calls.map(async (p: any) => {
           const { name, args } = p.functionCall;
+          emit({ type: "tool", name, label: TOOL_LABEL[name] || `Running ${name}…` });
+          const t0 = Date.now();
           try {
             const out = await runTool(name, args || {}, ctx, drafts);
-            trace.push({ name, args, ok: true, summary: summarize(out) });
+            trace.push({ name, args, ok: true, summary: summarize(out), ms: Date.now() - t0 });
+            gathered.push({ name, args, result: out });
             return { functionResponse: { name, response: { result: out } } };
           } catch (e: any) {
-            trace.push({ name, args, ok: false, summary: e.message });
+            trace.push({ name, args, ok: false, summary: e.message, ms: Date.now() - t0 });
             return { functionResponse: { name, response: { error: e.message } } };
           }
         }));
         contents.push({ role: "user", parts: responses });
+        emit({ type: "status", text: "Writing the answer…" });
       }
-      return { text: "I needed too many steps to answer that. Try a narrower question (one channel or one date).", drafts, trace, model };
     } catch (e: any) {
-      if (e instanceof Busy) { busy.push(e.message); if (elapsed() > BUDGET_MS - 6000) break; continue; }
-      throw e;
+      if (!(e instanceof Busy)) throw e;
+      busy.push(e.message);
+      if (elapsed() > BUDGET_MS) break;
+      emit({ type: "status", text: "Switching to a backup model…" });
     }
   }
-  return { text: busy.some((b) => /time/.test(b))
-      ? "That question took longer than the server time limit. Try a narrower question (one channel, one date or one metric) — or ask again; Gemini is sometimes slow under load."
-      : "Google's Gemini models are overloaded right now (all fallbacks returned 'high demand'). This is temporary — please try again in a minute. The dashboards and execution manager keep working.", drafts, trace, model: null, busy };
+  const reason = busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded";
+  return { text: await fallbackAnswer(reason, gathered, ctx), drafts, trace, model: null, busy, fallback: true, ms: elapsed() };
 }
 
 // exported for tests

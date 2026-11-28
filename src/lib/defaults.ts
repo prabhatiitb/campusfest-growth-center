@@ -57,6 +57,7 @@ export const DEFAULT_SCENARIO = {
   allocation: { C01: 57000, C02: 30000, C03: 10000, C04: 93000, C05: 57000, C06: 12000, C07: 41000 },
   sponsor: { C01: 30000, C04: 50000, C07: 20000 },
   elasticity: { C01: 0.85, C02: 0.6, C03: 0.6, C04: 0.85, C05: 0.85, C06: 0.5, C07: 0.85 },
+  ops: { B4: 10000, B5: 15000 }, // Stretch-only operating costs: B4 show-up messaging ~₹10k, B5 fest-day conversion ~₹15k
   levers: { reg_floor: 0.85, showup_floor: 0.85, squad_rate: 0.08, walkin_rate_stretch: 0.1 },
   assumptions: { show_up_with_intent: 0.82, show_up_without_intent: 0.7, walk_in_rate: 0.065 },
   capacity: { venue_concurrent: 3000, peak_share: 0.54, day1_share: 0.7 },

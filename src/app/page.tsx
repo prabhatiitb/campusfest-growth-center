@@ -62,7 +62,8 @@ export default function Overview() {
           <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-slate">
             <span>Identified → registered</span><b className="text-right text-navy num">{pct(o.rates.identified_to_registered)}</b>
             <span>Intent rate of confirmed</span><b className="text-right text-navy num">{pct(o.rates.intent_rate_confirmed)}</b>
-            <span>Show-up (confirmed → visited)</span><b className="text-right text-navy num">{o.rates.show_up_rate === null ? "after gates open" : pct(o.rates.show_up_rate)}</b>
+            <span title="Confirmed registrants who visited ÷ confirmed registrants. Walk-ins are not in this rate.">Show-up (confirmed who visited ÷ confirmed)</span><b className="text-right text-navy num">{o.rates.show_up_rate === null ? "after gates open" : `${pct(o.rates.show_up_rate)} · ${n0(f.confirmed_visited)} ÷ ${n0(f.status_now.confirmed)}`}</b>
+            {!pre && <><span>Walk-in visitors (no registration)</span><b className="text-right text-navy num">{n0(f.walk_in_visitors)} · not in show-up</b></>}
             <span>Verified admissions (entries)</span><b className="text-right text-navy num">{n0(f.verified_admissions)}</b>
           </div>
         </Card>

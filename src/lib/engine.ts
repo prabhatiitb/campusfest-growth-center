@@ -55,7 +55,9 @@ export function buildIndex(ds: Dataset) {
   const visitFirst = new Map<string, Checkin>();
   for (const c of verified) if (!visitFirst.has(c.person_id)) visitFirst.set(c.person_id, c);
   const campaignById = new Map(ds.campaigns.map((c) => [c.campaign_id, c]));
-  return { ds, personById, isExternal, intentFirst, regStartFirst, optOutFirst, nurturedFirst, regs, regByPerson, histByReg, verified, visitFirst, campaignById };
+  const eventsByPerson = new Map<string, Interaction[]>();
+  for (const i of ds.interactions) { if (!eventsByPerson.has(i.person_id)) eventsByPerson.set(i.person_id, []); eventsByPerson.get(i.person_id)!.push(i); }
+  return { eventsByPerson, ds, personById, isExternal, intentFirst, regStartFirst, optOutFirst, nurturedFirst, regs, regByPerson, histByReg, verified, visitFirst, campaignById };
 }
 
 export function statusAsOf(ix: Index, registration_id: string, asOf: number): string | null {
@@ -76,7 +78,7 @@ export type SliceMetrics = {
   spend: number; impressions: number; clicks: number; landing_sessions: number; anon_registration_starts: number;
   identified: number; high_intent_leads: number; form_starters: number; registrations: number;
   status: { confirmed: number; cancelled: number; waitlisted: number; interested: number; no_status: number };
-  confirmed_with_intent: number; visitors: number; nurtured: number; opted_out: number;
+  confirmed_with_intent: number; visitors: number; confirmed_visited: number; nurtured: number; opted_out: number;
   cost_per_identified: number | null; cost_per_high_intent_lead: number | null; cost_per_registration: number | null;
   cost_per_confirmed: number | null; cost_per_visitor: number | null;
   identified_to_registered: number | null; form_completion: number | null; confirm_rate: number | null;
@@ -86,7 +88,7 @@ export type SliceMetrics = {
 function emptySlice(): SliceMetrics {
   return { spend: 0, impressions: 0, clicks: 0, landing_sessions: 0, anon_registration_starts: 0, identified: 0, high_intent_leads: 0,
     form_starters: 0, registrations: 0, status: { confirmed: 0, cancelled: 0, waitlisted: 0, interested: 0, no_status: 0 },
-    confirmed_with_intent: 0, visitors: 0, nurtured: 0, opted_out: 0, cost_per_identified: null, cost_per_high_intent_lead: null,
+    confirmed_with_intent: 0, visitors: 0, confirmed_visited: 0, nurtured: 0, opted_out: 0, cost_per_identified: null, cost_per_high_intent_lead: null,
     cost_per_registration: null, cost_per_confirmed: null, cost_per_visitor: null, identified_to_registered: null, form_completion: null,
     confirm_rate: null, cancel_rate: null, intent_rate_confirmed: null, show_up_rate: null, opt_out_rate: null };
 }
@@ -102,7 +104,8 @@ function finish(m: SliceMetrics, postEvent: boolean) {
   m.confirm_rate = div(c, m.registrations);
   m.cancel_rate = div(m.status.cancelled, m.registrations);
   m.intent_rate_confirmed = div(m.confirmed_with_intent, c);
-  m.show_up_rate = postEvent ? div(m.visitors, c) : null;
+  // show-up = confirmed registrants who visited ÷ confirmed (walk-ins and non-confirmed visitors excluded)
+  m.show_up_rate = postEvent ? div(m.confirmed_visited, c) : null;
   m.opt_out_rate = div(m.opted_out, m.nurtured);
   return m;
 }
@@ -164,7 +167,8 @@ export function snapshot(ix: Index, asOfDay: string) {
   for (const [pid, c] of ix.visitFirst) {
     if (c.t > asOf) continue;
     const reg = ix.regByPerson.get(pid);
-    if (reg) add(reg.campaign_id, (m) => { m.visitors++; }); else { walkInVisitors++; total.visitors++; }
+    if (reg) { const conf = reg.t <= asOf && statusAsOf(ix, reg.registration_id, asOf) === "confirmed"; add(reg.campaign_id, (m) => { m.visitors++; if (conf) m.confirmed_visited++; }); }
+    else { walkInVisitors++; total.visitors++; }
   }
 
   const campaigns = ds.campaigns.map((c) => {
@@ -174,13 +178,7 @@ export function snapshot(ix: Index, asOfDay: string) {
   });
   finish(total, postEvent);
   total.form_completion = div(formDoneTotal, maturedTotal); (total as any).form_starters_matured = maturedTotal;
-  // owners
-  const owners = new Map<string, { owner_id: string; owner_name: string; campaigns: string[]; spend: number; identified: number; high_intent_leads: number; registrations: number; confirmed: number; cancelled: number; visitors: number }>();
-  for (const c of campaigns) {
-    const o = owners.get(c.owner_id) || { owner_id: c.owner_id, owner_name: c.owner_name, campaigns: [], spend: 0, identified: 0, high_intent_leads: 0, registrations: 0, confirmed: 0, cancelled: 0, visitors: 0 };
-    o.campaigns.push(c.campaign_name); o.spend += c.spend; o.identified += c.identified; o.high_intent_leads += c.high_intent_leads; o.registrations += c.registrations; o.confirmed += c.status.confirmed; o.cancelled += c.status.cancelled; o.visitors += c.visitors;
-    owners.set(c.owner_id, o);
-  }
+  const owners = aggregateOwners(campaigns, postEvent);
   const tgt = activeTarget(ds, asOf);
   const daysUntilEvent = Math.max(0, (ds.event.starts - asOf) / 86400e3);
   return {
@@ -189,8 +187,47 @@ export function snapshot(ix: Index, asOfDay: string) {
     totals: { ...total, walk_in_identified: walkInIdentified, walk_in_visitors: walkInVisitors, verified_admissions: admissions,
       visitors_by_day: Object.fromEntries([...visitorsByDay].map(([d, s]) => [d, s.size])) },
     campaigns,
-    owners: [...owners.values()].map((o) => ({ ...o, cost_per_visitor: postEvent ? div(o.spend, o.visitors) : null, cost_per_registration: div(o.spend, o.registrations) })),
+    owners,
   };
+}
+
+// ---------- Owner roll-up: same fields as a campaign, optionally excluding campaigns ----------
+type CampaignRow = SliceMetrics & { campaign_id: string; campaign_name: string; owner_id: string; owner_name: string; form_starters_matured?: number };
+const SUM_KEYS = ["spend", "impressions", "clicks", "landing_sessions", "anon_registration_starts", "identified", "high_intent_leads", "form_starters",
+  "registrations", "confirmed_with_intent", "visitors", "confirmed_visited", "nurtured", "opted_out"] as const;
+export function aggregateOwners(campaigns: CampaignRow[], postEvent: boolean, exclude: string[] = []) {
+  const out = new Map<string, any>();
+  for (const c of campaigns) {
+    if (exclude.includes(c.campaign_id)) continue;
+    let o = out.get(c.owner_id);
+    if (!o) { o = { owner_id: c.owner_id, owner_name: c.owner_name, campaign_ids: [], campaigns: [], ...emptySlice(), _done: 0, form_starters_matured: 0 }; out.set(c.owner_id, o); }
+    o.campaign_ids.push(c.campaign_id); o.campaigns.push(c.campaign_name);
+    for (const k of SUM_KEYS) o[k] += c[k];
+    for (const k of Object.keys(o.status) as (keyof SliceMetrics["status"])[]) o.status[k] += c.status[k];
+    const m = c.form_starters_matured ?? 0; o.form_starters_matured += m; o._done += (c.form_completion ?? 0) * m;
+  }
+  return [...out.values()].map((o) => { finish(o, postEvent); o.form_completion = div(Math.round(o._done), o.form_starters_matured); delete o._done; return o as CampaignRow & { campaign_ids: string[]; campaigns: string[] }; });
+}
+
+// ---------- Engagement vs show-up (observational comparison, no causal claim) ----------
+export function engagementVsShowup(ix: Index, asOfDay: string, eventType: string, campaignId?: string) {
+  const asOf = endOfDay(asOfDay);
+  const g = { exposed: { n: 0, visited: 0 }, not_exposed: { n: 0, visited: 0 } };
+  for (const r of ix.regs) {
+    if (r.t > asOf || ix.regByPerson.get(r.person_id) !== r) continue;
+    if (campaignId && r.campaign_id !== campaignId) continue;
+    if (statusAsOf(ix, r.registration_id, asOf) !== "confirmed") continue;
+    const hit = (ix.eventsByPerson.get(r.person_id) || []).some((i) => i.type === eventType && i.t <= asOf);
+    const v = ix.visitFirst.get(r.person_id);
+    const b = hit ? g.exposed : g.not_exposed; b.n++; if (v && v.t <= asOf) b.visited++;
+  }
+  const postEvent = asOf >= ix.ds.event.starts;
+  const rate = (b: { n: number; visited: number }) => (postEvent && b.n ? b.visited / b.n : null);
+  return { as_of: asOfDay, population: "confirmed registrants (latest status on the date), first registration per person, external only", event_type: eventType, campaign_id: campaignId ?? null,
+    exposed: { ...g.exposed, show_up_rate: rate(g.exposed) }, not_exposed: { ...g.not_exposed, show_up_rate: rate(g.not_exposed) },
+    difference_pts: rate(g.exposed) !== null && rate(g.not_exposed) !== null ? (rate(g.exposed)! - rate(g.not_exposed)!) * 100 : null,
+    randomised: false, holdout: false,
+    design_note: "Observational: exposure was not randomly assigned and there was no holdout group in 2025, so this difference cannot be read as the effect of the exposure." };
 }
 
 // ---------- Projection to event day (no future data) ----------
@@ -292,7 +329,7 @@ export function series(ix: Index, from: string, to: string, interval: "day" | "w
 
 // ---------- 2027 plan model (same maths as the deck) ----------
 export type PlanScenario = {
-  allocation: Record<string, number>; sponsor: Record<string, number>; elasticity: Record<string, number>;
+  allocation: Record<string, number>; sponsor: Record<string, number>; elasticity: Record<string, number>; ops?: Record<string, number>;
   levers: { reg_floor: number; showup_floor: number; squad_rate: number; walkin_rate_stretch: number };
   assumptions: Assumptions; capacity: { venue_concurrent: number; peak_share: number; day1_share: number };
 };
@@ -331,9 +368,11 @@ export function planModel(snapFinal: Snapshot, sc: PlanScenario) {
     const walkins = registeredVisitors * wr;
     const unique = registeredVisitors + walkins;
     const spend = sum(rows, "spend"), sponsor = sum(rows, "sponsor");
+    const ops = stretch ? Object.values(sc.ops || {}).reduce((a, b) => a + (Number(b) || 0), 0) : 0; // B4 + B5 operating costs (Stretch only)
     return { identified: Math.round(sum(rows, "identified")), registrations: Math.round(sum(rows, "registrations")), confirmed: Math.round(sum(rows, "confirmed")),
       registered_visitors: Math.round(registeredVisitors), squad_loop_visitors: Math.round(squad), walk_ins: Math.round(walkins), unique_visitors: Math.round(unique),
-      marketing_spend: spend, sponsor_money: sponsor, cost_per_visitor: Math.round(spend / unique), cost_per_visitor_all_in: Math.round((spend + sponsor) / unique),
+      marketing_spend: spend, sponsor_money: sponsor, ops_cost: ops, all_in_cost: spend + sponsor + ops,
+      cost_per_visitor: Math.round(spend / unique), cost_per_visitor_all_in: Math.round((spend + sponsor + ops) / unique),
       footfall: Math.round(unique * (snapFinal.totals.verified_admissions / Math.max(1, snapFinal.totals.visitors))),
       peak_inside: Math.round(unique * sc.capacity.day1_share * sc.capacity.peak_share) };
   };

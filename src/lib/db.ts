@@ -165,5 +165,6 @@ export async function loadThresholds() {
 export async function loadScenario() {
   const r = await q(`SELECT payload FROM plan_scenario WHERE id = 'default'`);
   const p = r[0]?.payload;
-  return (typeof p === "string" ? JSON.parse(p) : p) ?? DEFAULT_SCENARIO;
+  const v = (typeof p === "string" ? JSON.parse(p) : p) ?? {};
+  return { ...DEFAULT_SCENARIO, ...v, ops: { ...DEFAULT_SCENARIO.ops, ...(v.ops || {}) } };
 }
