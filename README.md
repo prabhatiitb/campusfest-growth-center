@@ -122,10 +122,10 @@ The Planner shows marketing, sponsor and ops as separate budget lines. Its what-
 - **RICE** = Reach × Impact (extra verified visitors from the model) × Confidence ÷ Effort.
   - Confidence: 0.9 = economics seen in 2025; 0.6 = mechanism seen; 0.5 = new mechanic.
   - Effort is measured in person-weeks [A].
-- **Spend gate:** an extra visitor must cost **≤ ₹150** (the 2025 average was ₹134). This gate is what cuts paid social and creators.
+- **Spend gate:** an extra visitor must cost **≤ ₹150 incremental** (the 2025 average was ₹134). This gate is what cuts paid social and creators.
 - **Target coverage:** RICE ranks efficiency, but the +2,630 gap needs scale. B1 stays "double down" despite its 4th-place RICE because it is the only bet big enough to close the gap.
 
-| Bet | Extra visitors | Conf. | Effort (p-wk) | RICE | ₹ / extra visitor | Call |
+| Bet | Extra visitors | Conf. | Effort (p-wk) | RICE | Incremental ₹ / extra visitor | Call |
 |---|---|---|---|---|---|---|
 | B1 College contingents + campus captains | +972 | 0.9 | 20 | 44 | ₹105 | Double down |
 | B2 Squad Pass referral loop | +725 | 0.9 / 0.5 | 4 | 136 | ₹52 | Double down |
@@ -133,6 +133,29 @@ The Planner shows marketing, sponsor and ops as separate budget lines. Its what-
 | B4 Show-up engineering | +249 | 0.6 | 3 | 50 | ₹40 | Run lean |
 | B5 Fest-day conversion | +149 | 0.5 | 9 | 8 | ₹101 | Run lean |
 | Cuts: paid social, creators | −301 | — | — | — | saves ₹1.12L | Cut |
+
+Incremental ₹ / extra visitor = (2027 spend − 2025 spend on the same channels) ÷ extra visitors. For example, B1: (₹1.91L − ₹0.89L) ÷ 972 = ₹105. B1's captain budget works out to ≈ ₹475 per captain (stipend, merch, certificate).
+
+### Full 10.5-week timeline (the deck shows a 4-line summary)
+
+| When | What happens |
+|---|---|
+| W1–2 | Wave-1 captains and clubs (60 colleges) · 60-second form and Squad Pass built · sponsor pitches start · dashboard live |
+| W3 | Squad Pass A/B goes live · sponsor deadline 21 Dec |
+| W4 | Review #1 → launch wave 2 and release the 15% reserve |
+| W5–9 | Sponsor activations, Contingent Cup · review #2 in W6 |
+| W8–10 | Conversion push (52% of 2025 registrations landed in the last 5 weeks [D]) |
+| T−7 / T−2 | RSVP reconfirmation, travel cards, timed entry slots (B4) |
+| 13–14 Feb | B5 live at the gates |
+
+### Dependencies
+
+- **B3 runs through B1's colleges.** Its visitors are counted on top of B1's.
+- **B2 and B4 share one digital pass.** Both need the form and pass built in W1–2.
+- **B4 is applied last** in the bridge, so its floors act on the already-enlarged funnel.
+- **B5 needs gate capacity.** It stops if the queue exceeds 15 min or more than 2,700 people are inside.
+- **Stretch depends on B3 sponsor money.** Without it the forecast drops to ≈ 3,830.
+- **Ops (₹25k: B4 ₹10k + B5 ₹15k) sit outside the ₹3L marketing budget.** The deck assumes they come from the fest operations budget [A].
 
 ## 6. Signals & thresholds
 
