@@ -54,6 +54,19 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   (globalThis as any).fetch = async () => ({ ok: false, status: 400, text: async () => '{"error":{"message":"API key not valid"}}' });
   let keyErr = ""; try { await chat([], "hello", { as_of: "2025-02-15", page: "Overview" }); } catch (e: any) { keyErr = e.message; }
   ok("bad key → clear error", /rejected the API key/.test(keyErr), keyErr);
+  // ---- runaway tool loop → forced answer (mode NONE) after step 5; low thinking requested ----
+  const bodies: any[] = [];
+  (globalThis as any).fetch = async (_u: string, init: any) => { const b = JSON.parse(init.body); bodies.push(b);
+    if (b.toolConfig.functionCallingConfig.mode === "NONE") return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "forced final answer" }] } }] }) };
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "get_overview", args: {} } }] } }] }) }; };
+  const forced = await chat([], "loop forever", { as_of: "2025-02-15", page: "Overview" });
+  ok("forced answer after tool-loop cap", forced.text === "forced final answer" && bodies.length === 6, { n: bodies.length });
+  ok("low thinking requested", bodies[0].generationConfig?.thinkingConfig?.thinkingLevel === "low");
+  let n400 = 0; (globalThis as any).fetch = async (_u: string, init: any) => { const b = JSON.parse(init.body);
+    if (b.generationConfig) { n400++; return { ok: false, status: 400, text: async () => '{"error":{"message":"thinking_level is not supported"}}' }; }
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "ok without thinking" }] } }] }) }; };
+  const nt = await chat([], "hi", { as_of: "2025-02-15", page: "Overview" });
+  ok("drops thinkingConfig if unsupported", nt.text === "ok without thinking" && n400 === 1, nt);
   delete process.env.GEMINI_API_KEY;
   const nk = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
   ok("no key → clear message", nk.text.includes("GEMINI_API_KEY"));

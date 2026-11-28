@@ -4,6 +4,8 @@ import fieldGuide from "../../data/seed/field_guide.json";
 // Primary model first, then fallbacks for 429/5xx "high demand" responses.
 const MODELS = () => [...new Set([process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])];
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const BUDGET_MS = 50000;   // stay under the 60 s function limit
+const PER_CALL_MS = 22000; // one slow model call must not consume the whole budget
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Busy extends Error {}
 const API = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
@@ -114,18 +116,29 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   }
   const base: any[] = history.slice(-12).map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
   base.push({ role: "user", parts: [{ text: message }] });
-  const body = (c: any[]) => ({
-    systemInstruction: { parts: [{ text: systemPrompt(ctx) }] },
+  const started = Date.now();
+  const elapsed = () => Date.now() - started;
+  let lowThinking = true; // Gemini 3.x: keep reasoning short so multi-tool answers fit the serverless time limit
+  const body = (c: any[], mustAnswer: boolean) => ({
+    systemInstruction: { parts: [{ text: systemPrompt(ctx) + (mustAnswer ? "\n\nTIME LIMIT REACHED: answer now from the tool results you already have; do not call more tools." : "") }] },
     contents: c,
     tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-    toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+    toolConfig: { functionCallingConfig: { mode: mustAnswer ? "NONE" : "AUTO" } },
+    ...(lowThinking ? { generationConfig: { thinkingConfig: { thinkingLevel: "low" } } } : {}),
   });
-  const call = async (model: string, c: any[]) => {
+  const call = async (model: string, c: any[], mustAnswer: boolean) => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`${API(model)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(c)) });
+      const remaining = BUDGET_MS - elapsed();
+      if (remaining < 4000) throw new Busy("time budget exhausted");
+      const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), Math.min(PER_CALL_MS, remaining - 1500));
+      let res: Response;
+      try { res = await fetch(`${API(model)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(c, mustAnswer)), signal: ac.signal }); }
+      catch (e: any) { clearTimeout(timer); if (e?.name === "AbortError") throw new Busy(`${model} timed out`); throw e; }
+      clearTimeout(timer);
       if (res.ok) return res.json();
       const t = await res.text();
-      if (RETRYABLE.has(res.status)) { if (attempt === 0) { await sleep(1200); continue; } throw new Busy(`${model} ${res.status}`); }
+      if (res.status === 400 && lowThinking && /thinking/i.test(t)) { lowThinking = false; continue; } // model without thinking levels
+      if (RETRYABLE.has(res.status)) { if (attempt === 0 && elapsed() < 20000) { await sleep(1000); continue; } throw new Busy(`${model} ${res.status}`); }
       if (res.status === 404) throw new Busy(`${model} not available`); // try the next model
       if (res.status === 400 && /API key/i.test(t)) throw new Error("Gemini rejected the API key — check GEMINI_API_KEY in the deployment settings.");
       throw new Error(`Gemini API ${res.status}: ${t.slice(0, 200)}`);
@@ -138,7 +151,8 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
     const contents = [...base]; drafts.length = 0; trace.length = 0;
     try {
       for (let step = 0; step < 8; step++) {
-        const j = await call(model, contents);
+        const mustAnswer = step >= 5 || elapsed() > 33000;
+        const j = await call(model, contents, mustAnswer);
         const content = j.candidates?.[0]?.content;
         if (!content?.parts?.length) return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model };
         const calls = content.parts.filter((p: any) => p.functionCall);
@@ -147,27 +161,28 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
           return { text: text || "(no answer)", drafts, trace, model };
         }
         contents.push(content); // keep the model turn verbatim (includes thought signatures required for multi-step tool use)
-        const responses: any[] = [];
-        for (const p of calls) {
+        const responses = await Promise.all(calls.map(async (p: any) => {
           const { name, args } = p.functionCall;
           try {
             const out = await runTool(name, args || {}, ctx, drafts);
             trace.push({ name, args, ok: true, summary: summarize(out) });
-            responses.push({ functionResponse: { name, response: { result: out } } });
+            return { functionResponse: { name, response: { result: out } } };
           } catch (e: any) {
             trace.push({ name, args, ok: false, summary: e.message });
-            responses.push({ functionResponse: { name, response: { error: e.message } } });
+            return { functionResponse: { name, response: { error: e.message } } };
           }
-        }
+        }));
         contents.push({ role: "user", parts: responses });
       }
       return { text: "I needed too many steps to answer that. Try a narrower question (one channel or one date).", drafts, trace, model };
     } catch (e: any) {
-      if (e instanceof Busy) { busy.push(e.message); continue; }
+      if (e instanceof Busy) { busy.push(e.message); if (elapsed() > BUDGET_MS - 6000) break; continue; }
       throw e;
     }
   }
-  return { text: "Google's Gemini models are overloaded right now (all fallbacks returned 'high demand'). This is temporary — please try again in a minute. The dashboards and execution manager keep working.", drafts, trace, model: null, busy };
+  return { text: busy.some((b) => /time/.test(b))
+      ? "That question took longer than the server time limit. Try a narrower question (one channel, one date or one metric) — or ask again; Gemini is sometimes slow under load."
+      : "Google's Gemini models are overloaded right now (all fallbacks returned 'high demand'). This is temporary — please try again in a minute. The dashboards and execution manager keep working.", drafts, trace, model: null, busy };
 }
 
 // exported for tests

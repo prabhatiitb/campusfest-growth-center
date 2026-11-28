@@ -7,7 +7,7 @@ export function notifyChanged() { if (typeof window !== "undefined") window.disp
 export async function api<T = any>(method: string, url: string, body?: any): Promise<T> {
   const r = await fetch(url, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+  if (!r.ok) throw new Error(j.error || (r.status === 504 ? "The server took too long (time limit). Try a narrower question or ask again." : `Request failed (${r.status})`));
   if (method !== "GET" && !(method === "POST" && url.startsWith("/api/plan")) && !url.startsWith("/api/copilot")) notifyChanged();
   return j as T;
 }
