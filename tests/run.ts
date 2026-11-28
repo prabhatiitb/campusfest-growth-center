@@ -1,4 +1,4 @@
-process.env.PGLITE_MEMORY = "1";
+if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
 import { loadIndex, loadThresholds, loadScenario } from "../src/lib/db";
 import { snapshot, planModel, projection, evaluate, series } from "../src/lib/engine";
 let fails = 0;

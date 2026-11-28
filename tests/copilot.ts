@@ -1,4 +1,4 @@
-process.env.PGLITE_MEMORY = "1";
+if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
 import { runTool, chat } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {

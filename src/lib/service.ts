@@ -225,7 +225,7 @@ export async function savePlan(actor: string, payload: any) {
   const next = { ...cur };
   for (const k of ["allocation", "sponsor", "elasticity", "levers", "assumptions", "capacity"]) if (payload[k]) next[k] = { ...cur[k], ...payload[k] };
   return write(actor, "update", "plan_scenario", "default", payload, async (qq) => {
-    await qq(`UPDATE plan_scenario SET payload = $1::jsonb, updated_at = now() WHERE id = 'default'`, [JSON.stringify(next)]);
+    await qq(`UPDATE plan_scenario SET payload = $1::text::jsonb, updated_at = now() WHERE id = 'default'`, [JSON.stringify(next)]);
     return next;
   });
 }

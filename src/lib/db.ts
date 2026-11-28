@@ -51,7 +51,7 @@ async function insertJson(qq: Q, table: string, rows: Row[]) {
   const colList = cols.map((c) => `"${c}"`).join(",");
   for (let i = 0; i < rows.length; i += 1500) {
     const chunk = JSON.stringify(rows.slice(i, i + 1500));
-    await qq(`INSERT INTO ${table} (${colList}) SELECT ${colList} FROM json_populate_recordset(NULL::${table}, $1::json)`, [chunk]);
+    await qq(`INSERT INTO ${table} (${colList}) SELECT ${colList} FROM json_populate_recordset(NULL::${table}, $1::text::json)`, [chunk]);
   }
 }
 
@@ -64,7 +64,7 @@ async function seedApp(qq: Q) {
   await qq(`DELETE FROM thresholds`);
   await insertJson(qq, "thresholds", DEFAULT_THRESHOLDS as unknown as Row[]);
   await qq(`DELETE FROM plan_scenario`);
-  await qq(`INSERT INTO plan_scenario (id, payload) VALUES ('default', $1::jsonb)`, [JSON.stringify(DEFAULT_SCENARIO)]);
+  await qq(`INSERT INTO plan_scenario (id, payload) VALUES ('default', $1::text::jsonb)`, [JSON.stringify(DEFAULT_SCENARIO)]);
   await qq(`DELETE FROM tasks`);
   await insertJson(qq, "tasks", SEED_TASKS as unknown as Row[]);
 }
@@ -104,7 +104,7 @@ export async function write<T>(actor: string, action: string, entity: string, en
   const d = await driver();
   return d.tx(async (qq) => {
     const r = await fn(qq);
-    await qq(`INSERT INTO audit_log (actor, action, entity, entity_id, detail) VALUES ($1, $2, $3, $4, $5::jsonb)`, [actor, action, entity, entityId, JSON.stringify(detail)]);
+    await qq(`INSERT INTO audit_log (actor, action, entity, entity_id, detail) VALUES ($1, $2, $3, $4, $5::text::jsonb)`, [actor, action, entity, entityId, JSON.stringify(detail)]);
     await bumpVersion(qq);
     return r;
   });
