@@ -1,0 +1,77 @@
+import { NextRequest, NextResponse } from "next/server";
+import * as svc from "@/lib/service";
+import { resetData } from "@/lib/db";
+import { chat } from "@/lib/copilot";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+type Ctx = { params: Promise<{ path: string[] }> };
+const ok = (data: any, status = 200) => NextResponse.json(data, { status, headers: { "cache-control": "no-store" } });
+const bad = (e: any, status = 400) => NextResponse.json({ error: e?.message || String(e) }, { status });
+
+async function handle(req: NextRequest, { params }: Ctx) {
+  const { path } = await params;
+  const [a, b, c] = path;
+  const m = req.method;
+  const sp = req.nextUrl.searchParams;
+  const asOf = sp.get("asOf");
+  const body = m === "GET" || m === "DELETE" ? null : await req.json().catch(() => ({}));
+  try {
+    if (a === "overview" && m === "GET") return ok(await svc.overview(asOf));
+    if (a === "channels" && m === "GET") return ok(await svc.channelTable(asOf, sp.get("campaign")));
+    if (a === "owners" && m === "GET") return ok(await svc.ownerTable(asOf));
+    if (a === "signals" && m === "GET") return ok(await svc.signals(asOf, sp.get("alerts") === "1"));
+    if (a === "timeseries" && m === "GET") return ok(await svc.timeseries({ start: sp.get("start") || undefined, end: sp.get("end") || undefined, interval: (sp.get("interval") as any) || "week", campaign_id: sp.get("campaign") || undefined }));
+    if (a === "plan") {
+      if (m === "GET") return ok(await svc.plan());
+      if (m === "POST") return ok(await svc.plan(body || {}));            // what-if, not saved
+      if (m === "PUT") { await svc.savePlan("user", body || {}); return ok(await svc.plan()); }
+    }
+    if (a === "campaigns") {
+      if (m === "GET" && !b) return ok({ campaigns: await svc.listCampaigns(), owners: svc.ownerList() });
+      if (m === "PATCH" && b) return ok(await svc.updateCampaign("user", b, body));
+    }
+    if (a === "activity") {
+      if (m === "GET") return ok(await svc.listActivity(sp.get("campaign") || undefined, Number(sp.get("limit")) || 400));
+      if (m === "POST") return ok(await svc.upsertActivity("user", body));
+      if (m === "DELETE" && b) return ok(await svc.deleteActivity("user", b));
+    }
+    if (a === "targets") {
+      if (m === "GET") return ok(await svc.listTargets());
+      if (m === "PATCH" && b) return ok(await svc.updateTarget("user", Number(b), body));
+    }
+    if (a === "tasks") {
+      if (m === "GET") return ok(await svc.listTasks({ status: sp.get("status") || undefined, owner_name: sp.get("owner") || undefined }));
+      if (m === "POST") return ok(await svc.createTask(body?.created_by === "copilot" ? "copilot" : "user", body), 201);
+      if (m === "PATCH" && b) return ok(await svc.updateTask("user", Number(b), body));
+      if (m === "DELETE" && b) return ok(await svc.deleteTask("user", Number(b)));
+    }
+    if (a === "thresholds") {
+      if (m === "GET") return ok(await (await import("@/lib/db")).loadThresholds());
+      if (m === "PATCH" && b) return ok(await svc.updateThreshold("user", b, body));
+    }
+    if (a === "registrations") {
+      if (m === "GET" && !b) return ok(await svc.findRegistrations(sp.get("q") || ""));
+      if (m === "GET" && b) return ok(await svc.registrationHistory(b));
+      if (m === "POST" && b) return ok(await svc.addStatusVersion("user", b, body?.status, body?.effective_at));
+    }
+    if (a === "health" && m === "GET") return ok(await svc.dataHealth());
+    if (a === "audit" && m === "GET") return ok(await svc.auditLog(Number(sp.get("limit")) || 50));
+    if (a === "reset" && m === "POST") { await resetData(body?.scope === "all" ? "all" : "data"); return ok({ reset: body?.scope === "all" ? "all" : "data" }); }
+    if (a === "copilot" && m === "POST") {
+      const msg = String(body?.message || "").slice(0, 2000);
+      if (!msg.trim()) return bad("Empty message");
+      const history = Array.isArray(body?.history) ? body.history.filter((t: any) => (t.role === "user" || t.role === "model") && typeof t.text === "string").map((t: any) => ({ role: t.role, text: t.text.slice(0, 4000) })) : [];
+      const r = await chat(history, msg, { as_of: svc.clampDay(body?.as_of), page: String(body?.page || "Overview").slice(0, 40) });
+      return ok(r);
+    }
+    return bad(`No route for ${m} /api/${path.join("/")}`, 404);
+  } catch (e: any) {
+    const status = /Gemini API/.test(e?.message) ? 502 : 400;
+    return bad(e, status);
+  }
+}
+
+export const GET = handle, POST = handle, PUT = handle, PATCH = handle, DELETE = handle;

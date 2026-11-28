@@ -1,0 +1,38 @@
+process.env.PGLITE_MEMORY = "1";
+import { loadIndex, loadThresholds, loadScenario } from "../src/lib/db";
+import { snapshot, planModel, projection, evaluate, series } from "../src/lib/engine";
+let fails = 0;
+const eq = (name: string, got: any, want: any, tol = 0.5) => {
+  const ok = typeof want === "number" ? Math.abs(got - want) <= tol : got === want;
+  if (!ok) fails++;
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}: got ${got} want ${want}`);
+};
+(async () => {
+  const t0 = Date.now();
+  const ix = await loadIndex();
+  console.log("load ms", Date.now() - t0, ix.ds.raw_counts);
+  const f = snapshot(ix, "2025-04-20");
+  eq("visitors", f.totals.visitors, 2050); eq("walk-in visitors", f.totals.walk_in_visitors, 125);
+  eq("identified external", f.totals.identified, 3625); eq("registrations", f.totals.registrations, 2800);
+  eq("confirmed", f.totals.status.confirmed, 2500); eq("cancelled", f.totals.status.cancelled, 183);
+  eq("spend", f.totals.spend, 274000); eq("admissions", f.totals.verified_admissions, 3250);
+  const by = (s: any, n: string) => s.campaigns.find((c: any) => c.campaign_name === n);
+  eq("paid cost/visitor", by(f, "Paid Social").cost_per_visitor, 273.5); eq("partnerships show-up", by(f, "College Partnerships").show_up_rate, 0.917, 0.001);
+  eq("target active", f.target?.visitors_goal, 2200);
+  const feb = snapshot(ix, "2025-02-15");
+  eq("paid ₹/HIL 15 Feb", by(feb, "Paid Social").cost_per_high_intent_lead, 250); eq("partnerships ₹/HIL 15 Feb", by(feb, "College Partnerships").cost_per_high_intent_lead, 97.2);
+  eq("creators HIL 15 Feb", by(feb, "Creator Partners").high_intent_leads, 31); eq("target active feb", feb.target?.visitors_goal, 1800);
+  const mar = snapshot(ix, "2025-03-15");
+  eq("paid CPR 15 Mar", by(mar, "Paid Social").cost_per_registration, 121.5, 1); eq("partnerships CPR 15 Mar", by(mar, "College Partnerships").cost_per_registration, 122.9, 1);
+  eq("spend 15 Mar", mar.totals.spend, 189575); eq("regs 15 Mar", mar.totals.registrations, 1562);
+  const sc = await loadScenario(); const th = await loadThresholds();
+  const p = planModel(f, sc);
+  eq("plan base", p.base.unique_visitors, 3158, 3); eq("plan stretch", p.stretch.unique_visitors, 4679, 3); eq("ceiling", p.capacity_ceiling, 7937, 2);
+  const proj = projection(ix, mar, sc.assumptions);
+  console.log("projection 15 Mar", proj);
+  const sig = evaluate(mar, th, proj);
+  console.log(sig.filter(s => s.status !== "not_measurable").map(s => `${s.threshold_id}|${s.scope_name}|${s.value === null ? null : Math.round(s.value * 1000) / 1000}|${s.status}|n=${s.sample}`).join("\n"));
+  const t1 = Date.now(); const ser = series(ix, "2025-01-15", "2025-04-20", "week"); console.log("series pts", ser.length, "ms", Date.now() - t1, ser[ser.length - 1]);
+  console.log(fails ? `\n${fails} FAILED` : "\nALL PASSED");
+  process.exit(fails ? 1 : 0);
+})();

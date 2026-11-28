@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+@theme {
+  --color-navy: #0B2545;
+  --color-ink: #1F2933;
+  --color-teal: #0F8B8D;
+  --color-amber: #C98204;
+  --color-coral: #C8413E;
+  --color-slate: #52606D;
+  --color-mute: #9AA5B1;
+  --color-line: #D9DEE5;
+  --color-tint: #F2F4F7;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html, body { background: #F7F8FA; color: var(--color-ink); }
+@utility card { @apply bg-white rounded-xl border border-line; }
+@utility card-h { @apply text-[13px] font-semibold text-navy; }
+@utility num { font-variant-numeric: tabular-nums; }
+@utility btn { @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50; }
+@utility btn-primary { @apply btn bg-navy text-white hover:bg-[#13335c]; }
+@utility btn-teal { @apply btn bg-teal text-white hover:bg-[#0c7476]; }
+@utility btn-ghost { @apply btn border border-line bg-white text-ink hover:bg-tint; }
+@utility btn-danger { @apply btn border border-coral/40 bg-white text-coral hover:bg-coral/5; }
+@utility inp { @apply w-full rounded-md border border-line bg-white px-2 py-1.5 text-sm outline-none focus:border-teal focus:ring-2 focus:ring-teal/15; }
+@utility lbl { @apply text-[11px] font-semibold uppercase tracking-wide text-slate; }
+table.t { @apply w-full text-sm; }
+table.t th { @apply bg-tint text-left text-[11px] font-semibold uppercase tracking-wide text-slate px-3 py-2 border-b border-line whitespace-nowrap; }
+table.t td { @apply px-3 py-2 border-b border-line/70 align-top; }
+table.t tr:hover td { @apply bg-[#FAFBFC]; }
