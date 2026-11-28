@@ -254,7 +254,24 @@ Claude (AI) helped with analysis, code and writing. Every number was checked aga
 **Live acceptance tests** (deployed URL, real Gemini, `/api/selftest?case=N`)
 
 <!-- RESULTS:START -->
-_Results are filled in after the deploy run._
+Run on 28–29 Nov 2026 against https://campusfest-growth-center-two.vercel.app. Latency is measured server-side for the whole Copilot turn (all Gemini calls plus tools). Model: `gemini-3.5-flash-lite` for every turn.
+
+| # | As of | Question | Result | Latency |
+|---|---|---|---|---|
+| 1 | 20 Apr | Which owner has the highest cost per confirmed registrant? | ✅ Nisha Rao: ₹75,000 ÷ 475 = **₹158** (other owners listed) | 1.7 s |
+| 2 | 20 Apr | Follow-up: her cost excluding Creator Partners? | ✅ Community Groups only: ₹16,000 ÷ 185 = **₹86** (`get_snapshot` with `exclude_campaign_ids:["C03"]`) | 1.5 s |
+| 3 | 20 Apr | Which college sent the most visitors? | ✅ Refused with no tool call ("no college field"); suggested visitors by campaign | 0.8 s |
+| 4 | 20 Apr | Did nurture emails increase turnout? | ✅ Emailed **77.2% (n=626)** vs not emailed **76.9% (n=1,874)**; also opened and clicked; no randomisation or holdout, so no causal claim; suggests a 2027 holdout | 2.6 s |
+| 5 | 20 Apr | How much cash did we collect in the bank? | ✅ Refused with no tool call ("no bank receipts field"); suggested spend by campaign | 0.8 s |
+| 6 | — | Move ₹20k from Paid Social to Student Referrals (2027 plan) | ✅ Base 3,158 → **3,286** (+128) · Stretch 4,679 → **4,731** (+52) · ₹/visitor ₹95 → ₹91 (marketing), all-in ₹91 → ₹90 | 1.7 s |
+| 7 | 15 Feb | Paid Social's cost per high-intent lead? | ✅ ₹24,000 ÷ 96 = **₹250**; red against the ₹200 stop line | 2.0 s |
+| 8 | 20 Apr | +₹10,000 on Paid Social row `AD-C02-0411`, re-ask | ✅ Owner answer updated (Arjun ₹1,17,000 ÷ 805 = ₹145; Nisha still highest at ₹158). Paid Social ₹/visitor = ₹1,03,000 ÷ 340 = **₹303** (was ₹274). Row restored exactly; totals back to ₹2,74,000 | 1.9 s + 1.6 s |
+| 9 | 15 Feb | Create a task for Arjun to move Paid Social to retargeting | ✅ Draft returned; task count unchanged before Confirm. After Confirm (same call as the UI button), task #5 appeared in Execution → Tasks with `created_by = copilot`. The test task is then deleted. | 1.6 s |
+
+**Issues found and fixed during the run**
+- The first runs led with `gemini-3.6-flash`. It timed out at the 12 s per-call limit on every call, so the fallback to Flash-Lite took 12.7–13.9 s per answer. Flash-Lite now leads (0.6–1.1 s per call).
+- Test 4's first run was right, but my wording check didn't accept "no randomisation or holdout". I fixed the check, not the answer.
+- Rounding note: the brief lists 77.0% for the not-emailed group. The exact figure is 1,442 ÷ 1,874 = 76.95%, which is 76.9% at 1 decimal. The overall show-up is 1,925 ÷ 2,500 = 77.0%.
 <!-- RESULTS:END -->
 
 ## 11. Known limitations
