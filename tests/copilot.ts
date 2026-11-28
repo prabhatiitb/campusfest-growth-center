@@ -41,6 +41,19 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   ok("function response sent", JSON.stringify(sent[1].contents).includes("functionResponse"));
   ok("system prompt has date + page", sent[0].systemInstruction.parts[0].text.includes("2025-02-15") && sent[0].systemInstruction.parts[0].text.includes("Overview"));
   ok("history passed", sent[0].contents.length === 3);
+  // ---- overload handling: primary model 503 twice → falls back to the next model ----
+  let calls: string[] = [];
+  (globalThis as any).fetch = async (url: string) => { calls.push(url.split("/models/")[1].split(":")[0]);
+    if (url.includes("gemini-3.8-flash")) return { ok: false, status: 503, text: async () => '{"error":{"code":503,"message":"high demand"}}' };
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "fallback answer" }] } }] }) }; };
+  const fb = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
+  ok("falls back to next model on 503", fb.text === "fallback answer" && fb.model === "gemini-3.6-flash" && calls.filter((c) => c === "gemini-3.8-flash").length === 2, { fb, calls });
+  (globalThis as any).fetch = async () => ({ ok: false, status: 503, text: async () => "busy" });
+  const allBusy = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
+  ok("all models busy → friendly message", /overloaded/.test(allBusy.text), allBusy);
+  (globalThis as any).fetch = async () => ({ ok: false, status: 400, text: async () => '{"error":{"message":"API key not valid"}}' });
+  let keyErr = ""; try { await chat([], "hello", { as_of: "2025-02-15", page: "Overview" }); } catch (e: any) { keyErr = e.message; }
+  ok("bad key → clear error", /rejected the API key/.test(keyErr), keyErr);
   delete process.env.GEMINI_API_KEY;
   const nk = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
   ok("no key → clear message", nk.text.includes("GEMINI_API_KEY"));

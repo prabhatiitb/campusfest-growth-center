@@ -1,7 +1,11 @@
 import * as svc from "./service";
 import fieldGuide from "../../data/seed/field_guide.json";
 
-const MODEL = () => process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// Primary model first, then fallbacks for 429/5xx "high demand" responses.
+const MODELS = () => [...new Set([process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])];
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+class Busy extends Error {}
 const API = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
 
 export type ChatTurn = { role: "user" | "model"; text: string };
@@ -108,46 +112,62 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   if (!key) {
     return { text: "The Copilot isn't connected yet: add GEMINI_API_KEY in the deployment settings (Vercel → Settings → Environment Variables) and redeploy. Everything else in the app works without it.", drafts, trace, model: null };
   }
-  const contents: any[] = history.slice(-12).map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
-  contents.push({ role: "user", parts: [{ text: message }] });
+  const base: any[] = history.slice(-12).map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
+  base.push({ role: "user", parts: [{ text: message }] });
   const body = (c: any[]) => ({
     systemInstruction: { parts: [{ text: systemPrompt(ctx) }] },
     contents: c,
     tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
     toolConfig: { functionCallingConfig: { mode: "AUTO" } },
   });
-  const model = MODEL();
-  for (let step = 0; step < 8; step++) {
-    const res = await fetch(`${API(model)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(contents)) });
-    if (!res.ok) {
+  const call = async (model: string, c: any[]) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(`${API(model)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(c)) });
+      if (res.ok) return res.json();
       const t = await res.text();
-      throw new Error(`Gemini API ${res.status}: ${t.slice(0, 300)}`);
+      if (RETRYABLE.has(res.status)) { if (attempt === 0) { await sleep(1200); continue; } throw new Busy(`${model} ${res.status}`); }
+      if (res.status === 404) throw new Busy(`${model} not available`); // try the next model
+      if (res.status === 400 && /API key/i.test(t)) throw new Error("Gemini rejected the API key — check GEMINI_API_KEY in the deployment settings.");
+      throw new Error(`Gemini API ${res.status}: ${t.slice(0, 200)}`);
     }
-    const j = await res.json();
-    const cand = j.candidates?.[0];
-    const content = cand?.content;
-    if (!content?.parts?.length) return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model };
-    const calls = content.parts.filter((p: any) => p.functionCall);
-    if (!calls.length) {
-      const text = content.parts.filter((p: any) => typeof p.text === "string" && !p.thought).map((p: any) => p.text).join("").trim();
-      return { text: text || "(no answer)", drafts, trace, model };
-    }
-    contents.push(content); // keep the model turn verbatim (includes thought signatures required for multi-step tool use)
-    const responses: any[] = [];
-    for (const p of calls) {
-      const { name, args } = p.functionCall;
-      try {
-        const out = await runTool(name, args || {}, ctx, drafts);
-        trace.push({ name, args, ok: true, summary: summarize(out) });
-        responses.push({ functionResponse: { name, response: { result: out } } });
-      } catch (e: any) {
-        trace.push({ name, args, ok: false, summary: e.message });
-        responses.push({ functionResponse: { name, response: { error: e.message } } });
+    throw new Busy(model);
+  };
+  const busy: string[] = [];
+  for (const model of MODELS()) {
+    // each model gets a clean run (tool results are cheap to recompute; thought signatures are model-specific)
+    const contents = [...base]; drafts.length = 0; trace.length = 0;
+    try {
+      for (let step = 0; step < 8; step++) {
+        const j = await call(model, contents);
+        const content = j.candidates?.[0]?.content;
+        if (!content?.parts?.length) return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model };
+        const calls = content.parts.filter((p: any) => p.functionCall);
+        if (!calls.length) {
+          const text = content.parts.filter((p: any) => typeof p.text === "string" && !p.thought).map((p: any) => p.text).join("").trim();
+          return { text: text || "(no answer)", drafts, trace, model };
+        }
+        contents.push(content); // keep the model turn verbatim (includes thought signatures required for multi-step tool use)
+        const responses: any[] = [];
+        for (const p of calls) {
+          const { name, args } = p.functionCall;
+          try {
+            const out = await runTool(name, args || {}, ctx, drafts);
+            trace.push({ name, args, ok: true, summary: summarize(out) });
+            responses.push({ functionResponse: { name, response: { result: out } } });
+          } catch (e: any) {
+            trace.push({ name, args, ok: false, summary: e.message });
+            responses.push({ functionResponse: { name, response: { error: e.message } } });
+          }
+        }
+        contents.push({ role: "user", parts: responses });
       }
+      return { text: "I needed too many steps to answer that. Try a narrower question (one channel or one date).", drafts, trace, model };
+    } catch (e: any) {
+      if (e instanceof Busy) { busy.push(e.message); continue; }
+      throw e;
     }
-    contents.push({ role: "user", parts: responses });
   }
-  return { text: "I needed too many steps to answer that. Try a narrower question (one channel or one date).", drafts, trace, model };
+  return { text: "Google's Gemini models are overloaded right now (all fallbacks returned 'high demand'). This is temporary — please try again in a minute. The dashboards and execution manager keep working.", drafts, trace, model: null, busy };
 }
 
 // exported for tests

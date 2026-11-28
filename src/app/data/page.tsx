@@ -22,8 +22,8 @@ export default function DataPage() {
       </div>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card title="Import-retry duplicates removed (by stable ID)">
-          <table className="t"><thead><tr><th>Table</th><th className="text-right">Raw rows</th><th className="text-right">Unique IDs</th><th className="text-right">Removed</th></tr></thead>
-            <tbody>{Object.entries(d.duplicate_rows_removed).map(([k, v]: any) => <tr key={k}><td>{k}</td><td className="text-right num">{n0(v.raw_rows)}</td><td className="text-right num">{n0(v.unique_ids)}</td><td className={`text-right num ${v.duplicates_removed ? "font-semibold text-coral" : "text-slate"}`}>{n0(v.duplicates_removed)}</td></tr>)}</tbody></table>
+          <div className="overflow-x-auto"><table className="t"><thead><tr><th>Table</th><th className="text-right">Raw rows</th><th className="text-right">Unique IDs</th><th className="text-right">Removed</th></tr></thead>
+            <tbody>{Object.entries(d.duplicate_rows_removed).map(([k, v]: any) => <tr key={k}><td>{k}</td><td className="text-right num">{n0(v.raw_rows)}</td><td className="text-right num">{n0(v.unique_ids)}</td><td className={`text-right num ${v.duplicates_removed ? "font-semibold text-coral" : "text-slate"}`}>{n0(v.duplicates_removed)}</td></tr>)}</tbody></table></div>
         </Card>
         <Card title="Who counts">
           <div className="lbl mb-1">People by type (only external count toward targets)</div>
