@@ -488,6 +488,19 @@ function toolNumbers(gathered: { result: any }[], question: string) {
   gathered.forEach((g) => walk(g.result));
   return set;
 }
+// people counts written in text: a number ≥ 100 followed within a few words by a people noun ("1,850 unique visitors")
+export function countsIn(t: string) {
+  return [...t.matchAll(/(?<![₹\d.,])(\d{1,3}(?:,\d{2,3})+|\d{3,})(?![\d.%])\s+(?:\w+\s+){0,2}?(visitors?|registrations?|registrants?|confirmed|people|identified|leads?|admissions?|entries|walk-ins?)\b/gi)]
+    .map((m) => Number(m[1].replace(/,/g, ""))).filter((n) => n >= 100);
+}
+/** People counts in the answer that are neither in the tool results nor a sum/difference of two supported counts in the same answer. */
+function unsupportedCounts(text: string, nums: Set<number>) {
+  const near = (v: number) => nums.has(v);
+  const all = [...new Set(countsIn(text))];
+  const supported = [...new Set([...all.filter(near), ...numbersIn(text)].filter(near))];
+  const derived = (v: number) => supported.some((a) => supported.some((b) => Math.abs(a - b) === v || a + b === v));
+  return all.filter((v) => !near(v) && !derived(v));
+}
 /** ₹ figures in the answer that are neither in this turn's tool results nor a sum/difference of two of them (±1 for rounding). */
 function unsupportedRupees(text: string, nums: Set<number>) {
   const near = (v: number) => nums.has(v) || nums.has(v - 1) || nums.has(v + 1);
@@ -532,8 +545,11 @@ function validate(text: string, question: string, called: Set<string>, gathered:
     if (bad.length) out.push({ kind: "bad_source", detail: `cites ${bad.join(", ")} which was not called in this turn` });
   }
   if (called.size > 0) {
-    const bad = unsupportedRupees(text, toolNumbers(gathered, question));
+    const tn = toolNumbers(gathered, question);
+    const bad = unsupportedRupees(text, tn);
     if (bad.length) out.push({ kind: "unsupported_figure", detail: `₹ figure(s) not in this turn's tool results: ${bad.map((b) => "₹" + b.toLocaleString("en-IN")).join(", ")}`, values: bad });
+    const badC = unsupportedCounts(text, tn);
+    if (badC.length) out.push({ kind: "unsupported_figure", detail: `count(s) not in this turn's tool results: ${badC.map((b) => b.toLocaleString("en-IN")).join(", ")}`, values: badC.map((v) => -v) });
   }
   if (isCounterfactual(question) && !/upper bound|between 0 and|\b0\s*(–|-|to)\s*[\d,]+|not a causal|isn['’]t a causal|cannot (say|know) how many|true (loss|effect) is unknown/i.test(text))
     out.push({ kind: "counterfactual", detail: "counterfactual answered as fact" });
@@ -564,7 +580,7 @@ const CORRECTION: Record<Problem["kind"], string> = {
 };
 // last resort for a stray computed figure: drop the sentences/bullets that contain it, keep the rest of a grounded answer
 function stripUnsupported(text: string, values: number[]) {
-  const hit = (seg: string) => rupeesIn(seg).some((v) => values.includes(v));
+  const hit = (seg: string) => rupeesIn(seg).some((v) => values.includes(v)) || countsIn(seg).some((v) => values.includes(-v));
   const lines = text.split("\n").map((line) => (hit(line) ? line.split(/(?<=[.;])\s+/).filter((x) => !hit(x)).join(" ") : line)).filter((l) => l.trim() && !/^[-*•]\s*$/.test(l.trim()));
   return lines.join("\n") + "\n(One figure that wasn't in the tool results was removed.)";
 }

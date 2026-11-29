@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn, loadOwnership, ownershipErrors, classifyQuestion, missingParts } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn, loadOwnership, ownershipErrors, classifyQuestion, missingParts, countsIn } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -177,6 +177,13 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   const snap7 = await runTool("get_snapshot", { as_of: "2025-04-20", exclude_campaign_ids: ["C07"] }, { as_of: "2025-04-20" }, []);
   const nis = snap7.owners.find((o: any) => o.owner === "Nisha Rao");
   ok("engine: Nisha without Community Groups = ₹59,000 ÷ 175 = ₹337; owns C03 + C07", nis.spend_inr === 59000 && nis.visitors === 175 && nis.cost_per_visitor_inr === 337 && nis.campaigns_owned.join() === "Creator Partners (C03),Community Groups (C07)", nis);
+  ok("countsIn finds people counts", countsIn("Total excluding Community Groups: 1,850 unique visitors; 2,050 visitors overall; 77% show-up").join() === "1850,2050");
+  let k6 = 0;
+  (globalThis as any).fetch = async () => { k6++; const parts = k6 % 2 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20" } } }]
+    : [{ text: "Community Groups has 165 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 165.\n- Total 2025 unique visitors: 2,050.\n- Excluding Community Groups: 1,850 unique visitors.\n- 2,050 − 165 = 1,885 visitors from other channels. (source: get_snapshot)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const r6: any = await chat([], "If we had never run Community Groups in 2025, how many fewer visitors?", { as_of: "2025-04-20", page: "Overview" });
+  ok("self-computed count 1,850 caught and removed; derived 1,885 kept", !/1,850/.test(r6.text) && /1,885/.test(r6.text) && /between 0 and 165/.test(r6.text), r6.text);
   // ---- bug 2: attendance segments and partition cross-check ----
   const at2 = await runTool("get_attendance", { as_of: "2025-04-20" }, { as_of: "2025-04-20" }, []);
   const sg = at2.visitor_segments;
