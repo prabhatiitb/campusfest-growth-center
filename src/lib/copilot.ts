@@ -123,8 +123,10 @@ export function forModel(v: any, key = "", parent = ""): any {
   if (v && typeof v === "object") {
     const out: any = {};
     const ratioUnit = v.unit === "ratio";
+    const inrUnit = v.unit === "INR";
     for (const [k, x] of Object.entries(v)) {
       if (typeof x === "number" && ((RATE_KEY.test(k) && Math.abs(x) <= 1.5) || parent === "vs_target" || (ratioUnit && k === "value"))) { out[`${k}_pct`] = r1(x * 100); continue; }
+      if (typeof x === "number" && inrUnit && /^(value|green_max|red_min|threshold)/.test(k)) { out[k] = r0(x); continue; }
       out[k] = forModel(x, k, key);
     }
     return out;

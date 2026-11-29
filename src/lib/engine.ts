@@ -210,12 +210,14 @@ export function attendanceByDay(ix: Index, asOfDay: string) {
     as_of: asOfDay,
     definition: "unique external people with ≥1 admitted + verified check-in on that IST calendar day",
     days: days.map((d, i) => ({ day: d, label: `Day ${i + 1}`, unique_visitors: byDay.get(d)!.size, first_time_visitors: firstTime.get(d) || 0,
-      returning_from_earlier_day: byDay.get(d)!.size - (firstTime.get(d) || 0), walk_ins: [...byDay.get(d)!].filter(walkIn).length })),
+      returning_from_earlier_day: byDay.get(d)!.size - (firstTime.get(d) || 0), walk_ins_seen_this_day: [...byDay.get(d)!].filter(walkIn).length })),
+    walk_in_visitors_total_unique: [...seen].filter(walkIn).length,
+    walk_in_note: "walk_ins_seen_this_day counts people on that day; a walk-in who came both days appears in both, so never add the days — use walk_in_visitors_total_unique.",
     visited_on_all_days: days.length > 1 ? [...count.values()].filter((n) => n === days.length).length : null,
     visited_on_exactly_one_day: [...count.values()].filter((n) => n === 1).length,
     total_unique_visitors: seen.size,
     answer_line: days.length > 1
-      ? days.map((d, i) => i === 0 ? `Day 1 (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} unique visitors` : `Day ${i + 1} (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} (${(firstTime.get(d) || 0).toLocaleString("en-IN")} first-time, ${(byDay.get(d)!.size - (firstTime.get(d) || 0)).toLocaleString("en-IN")} returning)`).join(" · ") + ` · both days: ${[...count.values()].filter((n) => n === days.length).length.toLocaleString("en-IN")} · total unique: ${seen.size.toLocaleString("en-IN")}`
+      ? days.map((d, i) => i === 0 ? `Day 1 (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} unique visitors` : `Day ${i + 1} (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} (${(firstTime.get(d) || 0).toLocaleString("en-IN")} first-time, ${(byDay.get(d)!.size - (firstTime.get(d) || 0)).toLocaleString("en-IN")} returning)`).join(" · ") + ` · both days: ${[...count.values()].filter((n) => n === days.length).length.toLocaleString("en-IN")} · total unique: ${seen.size.toLocaleString("en-IN")} (of whom ${[...seen].filter(walkIn).length.toLocaleString("en-IN")} unique walk-ins)`
       : null,
     check: days.length ? `sum of day uniques (${days.map((d) => byDay.get(d)!.size).join(" + ")}) − visitors on both days = total unique` : "event has not started",
   };
