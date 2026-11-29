@@ -36,7 +36,7 @@ export const TOOL_DECLARATIONS = [
     parameters: S("OBJECT", "", { properties: { as_of: DATE, exclude_campaign_ids: S("ARRAY", "Campaign ids to leave out, e.g. [\"C03\"]", { items: { type: "STRING" } }) } }) },
   { name: "engagement_vs_showup", description: "For 'did X increase turnout / show-up?' questions. Among confirmed registrants on the date: show-up rate and sample size for people who had an interaction of the given type vs those who did not, plus whether exposure was randomised or had a holdout.",
     parameters: S("OBJECT", "", { properties: { as_of: DATE, event_type: S("STRING", "Interaction type", { enum: ["nurture_email_sent", "nurture_email_opened", "nurture_email_clicked", "brochure_download", "event_question_submitted", "page_visit", "registration_start", "opted_out"] }), campaign_id: S("STRING", "Optional C01–C07") }, required: ["event_type"] }) },
-  { name: "get_attendance", description: "Festival attendance by day: unique verified external visitors per IST day, first-time visitors per day, returning visitors, walk-ins per day, visitors on both days, and the total unique. Use for any per-day / both-days / repeat-visit question — never SQL.",
+  { name: "get_attendance", description: "Festival attendance by day: unique verified external visitors per IST day, first-time and returning visitors, visitors on both days, total unique, and visitor_segments = Day-1-only / Day-2-only / both-days, each split into registered vs walk-in (walk-in = visitor with no registration). Use for any per-day, only-one-day, both-days, repeat-visit or registered-vs-walk-in attendance question — never SQL.",
     parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
   { name: "simulate_plan", description: "What-if on the 2027 Mumbai plan model (calibrated on 2025 channel economics). To shift money between channels pass `moves` (e.g. ₹20,000 from C02 Paid Social to C05 Student Referrals); they are applied to the saved plan. Returns before vs after for Base and Stretch (unique visitors, ₹/visitor marketing-only and all-in incl. sponsor + ₹25k B4/B5 ops) and the changed channels. Nothing is saved.",
     parameters: S("OBJECT", "", { properties: {
@@ -105,7 +105,7 @@ CAUSAL AND COUNTERFACTUAL QUESTIONS ("did X increase / cause / drive Y?", "if we
 
 SPEND GATE: the ₹150 gate applies only to NEW spend: (new spend − old spend on the same channels) ÷ extra visitors. A budget-neutral reallocation (moving money between channels) adds ₹0 of spend, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply. Never divide the moved amount by the visitor change.
 
-TOTALS: if run_readonly_sql returns a total (visitors, registrations, confirmed, identified, spend) that differs from its canonical_totals, do not present the query total as fact — report the canonical figure and flag the discrepancy. Use get_attendance for per-day attendance, never SQL, and include its answer_line figures (per-day uniques, first-time vs returning, both days, total).
+TOTALS: if run_readonly_sql returns a total (visitors, registrations, confirmed, identified, spend) that differs from its canonical_totals, do not present the query total as fact — report the canonical figure and flag the discrepancy. Use get_attendance for per-day attendance, never SQL, and include its answer_line figures (per-day uniques, first-time vs returning, both days, total). For "only on Day N" or registered-vs-walk-in splits, quote visitor_segments / segments_line (Day 1 only + Day 2 only + both days = total unique). Write "walk-ins".
 
 TOOLS: get_snapshot answers most questions in one call (campaign and owner tables carry spend, counts and unit costs). For a what-if on the 2027 plan, call simulate_plan with moves, and ALWAYS report both Base and Stretch as before → after with the change (e.g. "Base 3,158 → 3,198 (+40); Stretch 4,679 → 4,715 (+36)"). If you need several tools, request them in the SAME turn (parallel). At most ${MAX_TOOL_ROUNDS} tool rounds.
 Definitions (applied in tools): duplicates removed by stable IDs; external people only; visitor = ≥1 admitted + verified check-in; walk-ins = visitors with no registration; show-up = confirmed registrants who visited ÷ confirmed; status = latest version on/before the date; high-intent lead = identified person who downloaded the brochure or asked a question, credited to their first campaign. Before 12 Apr 2025 show-up and ₹/visitor do not exist yet — say so and use intent rate / projection.
@@ -224,26 +224,65 @@ async function simulate(args: any) {
 
 // Compare any total in a SQL result with the engine's canonical figure for the date; flag mismatches.
 const CANON: [string, RegExp][] = [["visitors", /visit|attend/i], ["registrations", /registr/i], ["confirmed", /confirm/i], ["identified", /identif|people|person/i], ["spend_inr", /spend|cost_total|budget_used/i]];
-export async function crossCheck(res: any, asOf: string) {
+export const toNum = (v: any): number | null => typeof v === "number" ? v : typeof v === "string" && /^-?\d{1,3}(,\d{2,3})*(\.\d+)?$|^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v.replace(/,/g, "")) : null;
+// Which canonical attendance number a column like "day2_only_walk_ins" refers to (undefined if unclear).
+function segmentValue(att: any, label: string, rowCols: string) {
+  const l = label.toLowerCase().replace(/[\s-]+/g, "_");
+  const seg = /both|all_days|two_days|2_days/.test(l) ? "both_days" : /day_?1|first_day|day_one/.test(l) && /only|exclusive|just/.test(l + rowCols) ? "day1_only"
+    : /day_?2|second_day|day_two/.test(l) && /only|exclusive|just/.test(l + rowCols) ? "day2_only" : null;
+  const field = /walk/.test(l) ? "walk_in" : /regist/.test(l) ? "registered" : "total";
+  if (seg && att.visitor_segments?.[seg]) return att.visitor_segments[seg][field];
+  if (!seg) {
+    // a one-row result whose other columns name the segment, e.g. {day2_only, registered, walk_ins}
+    const rc = rowCols.toLowerCase();
+    const rs = /both/.test(rc) ? "both_days" : /day_?1.*only|only.*day_?1/.test(rc) ? "day1_only" : /day_?2.*only|only.*day_?2/.test(rc) ? "day2_only" : null;
+    if (rs && /^(walk|regist)/.test(l)) return att.visitor_segments?.[rs]?.[field];
+    if (/walk/.test(l) && !rs) return att.walk_in_visitors_total_unique;
+  }
+  return undefined;
+}
+export async function crossCheck(res: any, asOf: string, sql = "") {
   // SQL is not date-aware: a total is consistent if it matches the canonical figure on the selected date OR at the final date
   const canonOf = async (d: string) => { const f = (await getSnapshot(d)).funnel_totals; return { visitors: f.visitors, registrations: f.registered, confirmed: f.confirmed, identified: f.identified, spend_inr: f.spend_inr } as Record<string, number>; };
-  const snap = { as_of: svc.clampDay(asOf) };
+  const day = svc.clampDay(asOf);
   const canonical = await canonOf(asOf), finalC = await canonOf("2025-04-20");
+  const filtered = /\b(where|having|group\s+by|join)\b/i.test(sql);
+  const usesVisits = /v_visits_external/i.test(sql);
+  const bySegment = /campaign_id|owner_id|first_touch|campaign_name|owner_name/i.test(sql);
+  let att: any = null;
+  if (usesVisits) { const { ix } = await svc.context("2025-04-20"); att = attendanceByDay(ix, "2025-04-20"); }
+  const partition = new Set<number>();
+  if (att) {
+    for (const v of Object.values(att.visitor_segments || {}) as any[]) [v.total, v.registered, v.walk_in].forEach((x) => partition.add(x));
+    for (const d of att.days) [d.unique_visitors, d.first_time_visitors, d.returning_from_earlier_day, d.walk_ins_seen_this_day].forEach((x) => partition.add(x));
+    [att.total_unique_visitors, att.walk_in_visitors_total_unique, att.visited_on_all_days, att.visited_on_exactly_one_day, att.total_unique_visitors - att.walk_in_visitors_total_unique].forEach((x) => x !== null && partition.add(x));
+  }
   const mismatches: any[] = [];
   const rows: any[] = res.rows || [];
-  rows.slice(0, 10).forEach((row, i) => {
-    const isTotalRow = rows.length === 1 || Object.values(row).some((v) => typeof v === "string" && /^(total|all|overall)$/i.test(v));
-    for (const [col, v] of Object.entries(row)) {
-      if (typeof v !== "number") continue;
-      if (!(isTotalRow || /total|overall|unique|all_/i.test(col))) continue;
+  rows.slice(0, 20).forEach((row, i) => {
+    const rowLabel = Object.values(row).filter((v) => typeof v === "string" && toNum(v) === null).join(" ");
+    for (const [col, raw] of Object.entries(row)) {
+      const v = toNum(raw); if (v === null) continue;
+      if (/day_ist|date|_id$|^id$|avg|rate|pct|share|ratio/i.test(col)) continue;
       const hit = CANON.find(([, re]) => re.test(col));
-      if (!hit || !/total|overall|unique|count|sum|all|^n_|num/i.test(col + (isTotalRow ? " total" : ""))) continue;
-      if (/day|per_|by_|avg|rate|pct|share/i.test(col)) continue;
-      if (v !== canonical[hit[0]] && v !== finalC[hit[0]]) mismatches.push({ row: i, column: col, query_value: v, canonical: hit[0], canonical_value: snap.as_of === "2025-04-20" ? finalC[hit[0]] : canonical[hit[0]], canonical_final_value: finalC[hit[0]] });
+      // (a) no subset can exceed the total
+      if (hit && v > Math.max(canonical[hit[0]], finalC[hit[0]]))
+        mismatches.push({ row: i, column: col, query_value: v, canonical: hit[0], canonical_value: day === "2025-04-20" ? finalC[hit[0]] : canonical[hit[0]], why: "a subset cannot exceed the total" });
+      // (b) an unfiltered one-row total must equal the canonical total
+      else if (hit && !filtered && rows.length === 1 && v !== canonical[hit[0]] && v !== finalC[hit[0]])
+        mismatches.push({ row: i, column: col, query_value: v, canonical: hit[0], canonical_value: day === "2025-04-20" ? finalC[hit[0]] : canonical[hit[0]], why: "unfiltered total differs" });
+      // (c) attendance subsets (only / both days / walk-ins) must match the canonical partition
+      else if (att && !bySegment && /only|both|walk|single|exclusive|registered/i.test(col + " " + rowLabel)) {
+        const expect = segmentValue(att, `${col} ${rowLabel}`, `${Object.keys(row).join(" ")}`);
+        if (expect === undefined ? !partition.has(v) : v !== expect)
+          mismatches.push({ row: i, column: col, query_value: v, canonical: "attendance_segments", canonical_value: att.segments_line, expected: expect, why: "attendance subset does not match the canonical partition" });
+      }
     }
   });
-  return { ...res, canonical_totals: { as_of: snap.as_of, ...canonical }, canonical_totals_final: { as_of: "2025-04-20", ...finalC }, cross_check: { mismatches,
-    rule: mismatches.length ? "MISMATCH: a total in this query differs from the engine's canonical figure. Do not present the query total as fact; report the canonical figure and flag the discrepancy (likely missing a filter or a different definition)." : "No total contradicts the canonical figures." } };
+  return { ...res, canonical_totals: { as_of: day, ...canonical }, canonical_totals_final: { as_of: "2025-04-20", ...finalC },
+    ...(att ? { canonical_attendance: { segments_line: att.segments_line, answer_line: att.answer_line, rule: "day1-only + day2-only + both days = total unique; registered + walk-ins = total unique" } } : {}),
+    cross_check: { mismatches,
+      rule: mismatches.length ? "MISMATCH: a figure in this query contradicts the engine's canonical figures. Do not present it as fact; report the canonical figure and flag the discrepancy (likely a missing filter or a different definition)." : "No figure contradicts the canonical figures." } };
 }
 
 async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: TaskDraft[]): Promise<any> {
@@ -269,7 +308,7 @@ async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: 
     case "list_campaigns": return svc.listCampaigns();
     case "recent_changes": return svc.auditLog(Math.min(Number(args?.limit) || 20, 50));
     case "get_attendance": { const { ix, asOf: d } = await svc.context(asOf); return attendanceByDay(ix, d); }
-    case "run_readonly_sql": return crossCheck(forModel(await svc.readonlySql(args?.sql)), asOf);
+    case "run_readonly_sql": return crossCheck(forModel(await svc.readonlySql(args?.sql)), asOf, String(args?.sql || ""));
     case "get_data_dictionary": return { fields: fieldGuide, not_in_dataset: DATA_SCOPE.missing.map(([m]) => m), rules: (await svc.dataHealth()).rules };
     case "draft_task": {
       const d: TaskDraft = { title: String(args?.title || "").slice(0, 200), description: String(args?.description || ""), owner_name: args?.owner_name || null,
@@ -288,22 +327,45 @@ const summarize = (v: any) => { const s = JSON.stringify(v); return s.length > 1
 const inrS = (v: number | null) => (v === null || v === undefined ? "—" : "₹" + Math.round(v).toLocaleString("en-IN"));
 
 // Deterministic answer when Gemini cannot finish: the key figures for the date, clearly labelled, never a bare timeout.
-async function fallbackAnswer(reason: string, gathered: { name: string; result: any }[], ctx: { as_of: string }) {
+// Deterministic answer when Gemini can't give a verified one: the tools' figures in plain sentences, only what relates to the question.
+const human = (k: string) => k.replace(/_inr$/, "").replace(/_pct$/, " %").replace(/_/g, " ").trim();
+const nf = (v: any) => { const n = toNum(v); return n === null ? String(v) : n.toLocaleString("en-IN"); };
+async function fallbackAnswer(reason: string, gathered: { name: string; args?: any; result: any }[], ctx: { as_of: string }, question = "") {
+  const verification = /verif/.test(reason);
+  const lines = [verification ? "I couldn't verify the model's wording against this turn's data, so here are the figures the tools returned:" : `Gemini didn't give an answer in time (${reason}), so here are the figures from the engine:`];
+  const ql = question.toLowerCase();
   let snap = gathered.find((g) => g.name === "get_snapshot")?.result;
-  if (!snap) { try { snap = await getSnapshot(ctx.as_of); } catch { snap = null; } }
-  const lines = [`I couldn't get a verified answer from Gemini (${reason}), so here are the figures from the engine, without interpretation.`];
-  const other = gathered.filter((g) => g.name !== "get_snapshot");
-  for (const g of other) {
-    if (g.name === "engagement_vs_showup") lines.push(`- ${g.result.event_type}: ${g.result.exposed.show_up_pct}% show-up (n=${g.result.exposed.n}) vs ${g.result.not_exposed.show_up_pct}% (n=${g.result.not_exposed.n}); not randomised, no holdout — no causal claim.`);
-    else if (g.name === "simulate_plan") lines.push(`- Plan what-if: Base ${g.result.before.base.unique_visitors} → ${g.result.after.base.unique_visitors}, Stretch ${g.result.before.stretch.unique_visitors} → ${g.result.after.stretch.unique_visitors} visitors.`);
-    else lines.push(`- ${g.name}: ${summarize(g.result)}`);
+  const subject = (snap || (snap = await getSnapshot(ctx.as_of).catch(() => null)))?.campaigns?.find((c: any) => ql.includes(String(c.campaign).toLowerCase()) || ql.includes(String(c.campaign).toLowerCase().split(" ")[0]));
+  const seen = new Set<string>();
+  for (const g of gathered) {
+    const k = g.name + JSON.stringify(g.args || {}); if (seen.has(k)) continue; seen.add(k);
+    const r = g.result;
+    if (g.name === "run_readonly_sql") {
+      const rows: any[] = r.rows || [];
+      const sentence = (row: any) => Object.entries(row).map(([c, v]) => (toNum(v) !== null ? `${nf(v)} ${human(c)}` : `${human(c)} ${v}`)).join("; ");
+      if (!rows.length) lines.push("- The query returned no rows.");
+      else if (rows.length === 1) lines.push(`- ${subject ? subject.campaign + ": " : ""}${sentence(rows[0])}.`);
+      else rows.slice(0, 8).forEach((row) => lines.push(`- ${sentence(row)}.`));
+      if (r.cross_check?.mismatches?.length) lines.push(`- Note: this conflicts with the engine's canonical figures (${r.cross_check.mismatches.map((m: any) => `${human(m.column)} ${nf(m.query_value)} vs ${typeof m.canonical_value === "number" ? nf(m.canonical_value) : m.canonical_value}`).join("; ")}); the engine's figure is the correct one.`);
+    } else if (g.name === "get_attendance") { lines.push(`- ${r.answer_line}.`); if (r.segments_line && /only|both|walk|regist/i.test(ql)) lines.push(`- ${r.segments_line}.`); }
+    else if (g.name === "engagement_vs_showup") lines.push(`- ${human(r.event_type)}: ${r.exposed.show_up_pct}% show-up (n=${nf(r.exposed.n)}) vs ${r.not_exposed.show_up_pct}% (n=${nf(r.not_exposed.n)}); not randomised, no holdout, so no causal claim.`);
+    else if (g.name === "simulate_plan") lines.push(`- 2027 plan what-if: Base ${nf(r.before.base.unique_visitors)} → ${nf(r.after.base.unique_visitors)}, Stretch ${nf(r.before.stretch.unique_visitors)} → ${nf(r.after.stretch.unique_visitors)} visitors${r.budget_neutral ? "; budget-neutral, so the ₹150 gate doesn't apply" : ""}.`);
   }
-  if (snap) {
-    const f = snap.funnel_totals;
-    lines.push(`- As of ${snap.as_of}: spend ${inrS(f.spend_inr)}, ${f.registered.toLocaleString("en-IN")} registered, ${f.confirmed.toLocaleString("en-IN")} confirmed, ${f.visitors.toLocaleString("en-IN")} visitors${f.show_up_pct !== null ? `, show-up ${f.show_up_pct}%` : ""}.`);
-    for (const o of snap.owners) lines.push(`- ${o.owner}: ${inrS(o.spend_inr)} spend, ${o.confirmed} confirmed (${inrS(o.cost_per_confirmed_inr)}/confirmed)${o.cost_per_visitor_inr !== null ? `, ${inrS(o.cost_per_visitor_inr)}/visitor` : ""}.`);
+  const usedOther = lines.length > 1;
+  if (snap && (!usedOther || gathered.some((g) => g.name === "get_snapshot"))) {
+    let camp = snap.campaigns.filter((c: any) => ql.includes(String(c.campaign).toLowerCase()) || ql.includes(String(c.channel || "").toLowerCase()));
+    if (!camp.length && /\b(channels?|campaigns?)\b/.test(ql)) camp = snap.campaigns;
+    let own = snap.owners.filter((o: any) => ql.includes(String(o.owner).toLowerCase()) || ql.includes(String(o.owner).toLowerCase().split(" ")[0]));
+    if (!own.length && /\bowners?\b/.test(ql)) own = snap.owners;
+    for (const c of camp) lines.push(`- ${c.campaign}: ${inrS(c.spend_inr)} spend, ${nf(c.registered)} registered, ${nf(c.confirmed)} confirmed, ${nf(c.visitors)} visitors${c.show_up_pct !== null ? `, ${c.show_up_pct}% show-up, ${inrS(c.cost_per_visitor_inr)}/visitor` : ""}.`);
+    for (const o of own) lines.push(`- ${o.owner}: ${inrS(o.spend_inr)} spend, ${nf(o.confirmed)} confirmed (${inrS(o.cost_per_confirmed_inr)}/confirmed)${o.cost_per_visitor_inr !== null ? `, ${inrS(o.cost_per_visitor_inr)}/visitor` : ""}.`);
+    if (!camp.length && !own.length && !usedOther) {
+      const f = snap.funnel_totals;
+      lines.push(`- As of ${snap.as_of}: spend ${inrS(f.spend_inr)}, ${nf(f.registered)} registered, ${nf(f.confirmed)} confirmed, ${nf(f.visitors)} visitors${f.show_up_pct !== null ? `, show-up ${f.show_up_pct}%` : ""}.`);
+    }
   }
-  lines.push("Missing: the model's reading of your exact question. Ask again for a full answer — the data above is current. (source: get_snapshot, as of " + ctx.as_of + ")");
+  const tools = [...new Set(gathered.map((g) => g.name))];
+  lines.push(`Ask again for a full explanation. (source: ${tools.length ? tools.join(", ") : "get_snapshot"}, as of ${ctx.as_of})`);
   return lines.join("\n");
 }
 
@@ -326,6 +388,8 @@ export const isCounterfactual = (q: string) =>
   /\b(if (we|they|it) (had )?(never|not|hadn['’]t|didn['’]t|stopped|dropped|cut)|had we (not|never)|what if we hadn['’]t|would (we )?have (had|got|lost|seen)|without (running|the|any|paid|creator|referral|campus|college|community|organic|student|nurture)|never (ran|run))\b/i.test(q);
 const COUNTERFACTUAL_NOTE = "\n\nSERVER NOTE: this is a COUNTERFACTUAL question, so the causal policy applies. Call get_snapshot, then LEAD with \"<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels.\" N is an upper bound, never the loss. Then suggest a 2027 geo holdout.";
 
+/** Every number written in the text, with thousands separators (Indian or Western) removed. */
+export const numbersIn = (t: string) => new Set([...t.matchAll(/\d[\d,]*(?:\.\d+)?/g)].map((m) => Number(m[0].replace(/,/g, ""))).filter((n) => !Number.isNaN(n)));
 type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch"; detail: string };
 function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[]): Problem[] {
   const out: Problem[] = [];
@@ -342,9 +406,12 @@ function validate(text: string, question: string, called: Set<string>, gathered:
     out.push({ kind: "gate", detail: "applied the ₹150 gate to a budget-neutral move" });
   for (const g of gathered.filter((x) => x.name === "run_readonly_sql" && x.result?.cross_check?.mismatches?.length)) {
     for (const mm of g.result.cross_check.mismatches) {
-      const canon = Number(mm.canonical_value).toLocaleString("en-IN"), wrong = Number(mm.query_value).toLocaleString("en-IN");
-      if (!text.includes(canon) || (text.includes(wrong) && !/discrepan|differ|mismatch|doesn['’]t match|does not match/i.test(text)))
-        out.push({ kind: "total_mismatch", detail: `SQL total ${wrong} ≠ canonical ${canon} (${mm.canonical})` });
+      const nums = numbersIn(text);
+      const canonNums: number[] = typeof mm.canonical_value === "number" ? [mm.canonical_value] : [...numbersIn(String(mm.canonical_value))];
+      const statesWrong = nums.has(Number(mm.query_value));
+      const flagged = /discrepan|differ|mismatch|doesn['’]t match|does not match|inconsistent/i.test(text);
+      if ((statesWrong && !flagged) || !canonNums.some((c) => nums.has(c)))
+        out.push({ kind: "total_mismatch", detail: `SQL figure ${mm.query_value} (${mm.column}) contradicts canonical ${typeof mm.canonical_value === "number" ? mm.canonical_value : "attendance segments"}` });
     }
   }
   return out;
@@ -494,8 +561,8 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   if (problems.some((p) => p.kind === "counterfactual") || (!out && counterfactual)) text = await counterfactualFallback(message, ctx);
   else if (problems.some((p) => p.kind === "gate") && sim) text = gateFallback(sim);
   else {
-    const reason = !out ? (busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded") : "its answer could not be verified against this turn's data";
-    text = await fallbackAnswer(reason, gathered, ctx);
+    const reason = !out ? (busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded") : "verification";
+    text = await fallbackAnswer(reason, gathered, ctx, message);
   }
   return { text, drafts: dedupe(drafts), trace, model: out?.model ?? null, busy, fallback: true, ms: elapsed(), attempts, regenerated, unresolved: problems.map((p) => p.kind) };
 }

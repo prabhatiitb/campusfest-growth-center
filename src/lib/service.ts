@@ -323,7 +323,7 @@ export async function readonlySql(sqlIn: string) {
     await qq(`SET TRANSACTION READ ONLY`);
     try { await qq(`SET LOCAL statement_timeout = '5s'`); } catch { /* not supported everywhere */ }
     const rows = await qq(`SELECT * FROM (${sql}) AS _copilot_q LIMIT 200`);
-    return { row_count: rows.length, rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) && /count|sum|total|n_|num|visit|regist|confirm|spend/i.test(k) ? Number(v) : v]))) };
+    return { row_count: rows.length, rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : typeof v === "string" && /^-?(0|[1-9]\d*)(\.\d+)?$/.test(v) && v.length <= 15 ? Number(v) : v]))) }; // bigint/numeric come back as strings
   });
 }
 

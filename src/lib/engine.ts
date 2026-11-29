@@ -206,6 +206,18 @@ export function attendanceByDay(ix: Index, asOfDay: string) {
   const count = new Map<string, number>();
   for (const s of byDay.values()) for (const p of s) count.set(p, (count.get(p) || 0) + 1);
   const walkIn = (p: string) => !ix.regByPerson.has(p);
+  // partition of unique visitors by which days they came, each split registered vs walk-in (walk-in = no registration at all)
+  const personDays = new Map<string, string[]>();
+  for (const [d, set] of byDay) for (const p of set) { if (!personDays.has(p)) personDays.set(p, []); personDays.get(p)!.push(d); }
+  const seg: Record<string, { total: number; registered: number; walk_in: number }> = {};
+  for (const [p, ds] of personDays) {
+    const key = ds.length === days.length && days.length > 1 ? "both_days" : ds.length === 1 ? `day${days.indexOf(ds[0]) + 1}_only` : `days_${ds.map((d) => days.indexOf(d) + 1).sort().join("_")}`;
+    seg[key] ??= { total: 0, registered: 0, walk_in: 0 };
+    seg[key].total++; if (walkIn(p)) seg[key].walk_in++; else seg[key].registered++;
+  }
+  const segSum = Object.values(seg).reduce((a, x) => a + x.total, 0);
+  const walkSum = Object.values(seg).reduce((a, x) => a + x.walk_in, 0);
+  const fmt = (n: number) => n.toLocaleString("en-IN");
   return {
     as_of: asOfDay,
     definition: "unique external people with ≥1 admitted + verified check-in on that IST calendar day",
@@ -219,6 +231,11 @@ export function attendanceByDay(ix: Index, asOfDay: string) {
     answer_line: days.length > 1
       ? days.map((d, i) => i === 0 ? `Day 1 (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} unique visitors` : `Day ${i + 1} (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} (${(firstTime.get(d) || 0).toLocaleString("en-IN")} first-time, ${(byDay.get(d)!.size - (firstTime.get(d) || 0)).toLocaleString("en-IN")} returning)`).join(" · ") + ` · both days: ${[...count.values()].filter((n) => n === days.length).length.toLocaleString("en-IN")} · total unique: ${seen.size.toLocaleString("en-IN")} (of whom ${[...seen].filter(walkIn).length.toLocaleString("en-IN")} unique walk-ins)`
       : null,
+    visitor_segments: seg,
+    segments_line: days.length > 1
+      ? Object.entries(seg).sort(([a], [b]) => (a === "both_days" ? 1 : b === "both_days" ? -1 : a.localeCompare(b))).map(([k, v]) => `${k === "both_days" ? "Both days" : k.replace(/^day(\d+)_only$/, "Day $1 only").replace(/_/g, " ")}: ${fmt(v.total)} (${fmt(v.registered)} registered, ${fmt(v.walk_in)} walk-ins)`).join(" · ") + ` · total ${fmt(segSum)} (${fmt(segSum - walkSum)} registered, ${fmt(walkSum)} walk-ins)`
+      : null,
+    consistency: { segments_sum: segSum, equals_total_unique: segSum === seen.size, walk_ins_sum: walkSum, equals_unique_walk_ins: walkSum === [...seen].filter(walkIn).length },
     check: days.length ? `sum of day uniques (${days.map((d) => byDay.get(d)!.size).join(" + ")}) − visitors on both days = total unique` : "event has not started",
   };
 }

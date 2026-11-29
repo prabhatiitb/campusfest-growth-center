@@ -3,7 +3,7 @@
 // Case 8 edits one Paid Social marketing row (+₹10,000) and restores it exactly; case 9 deletes its test task unless keep=1.
 import { chat, getSnapshot, runTool, hasFigures } from "./copilot";
 import * as svc from "./service";
-import { q, write } from "./db";
+import { q, write, resetData } from "./db";
 
 type Check = { name: string; pass: boolean; detail?: any };
 const has = (t: string, ...xs: (string | RegExp)[]) => xs.every((x) => (typeof x === "string" ? t.replace(/\s+/g, " ").includes(x) : x.test(t)));
@@ -24,7 +24,11 @@ const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 
 export async function runCase(n: number, opts: { keep?: boolean; part?: number } = {}) {
   if (n === 0) return pingModels();
-  if (n >= 10 && n <= 15) return runRepeated(n);
+  if ((n >= 10 && n <= 15) || n === 17 || n === 18) return runRepeated(n);
+  if (n === 99) { // same action as the "Restore original 2025 data" button (POST /api/reset {scope:"data"})
+    await resetData("data"); const m = await svc.meta(); const f = (await getSnapshot("2025-04-20")).funnel_totals;
+    return { case: 99, restored: true, meta: m, visitors: f.visitors, spend_inr: f.spend_inr, pass: m.audit_since_reset === 0 && m.edited_rows === 0 && f.visitors === 2050 && f.spend_inr === 274000 };
+  }
   if (n === 16) return runVaried(opts.part);
   const checks: Check[] = []; const turns: any[] = [];
   const ck = (name: string, pass: boolean, detail?: any) => checks.push({ name, pass, ...(pass ? {} : { detail }) });
@@ -156,6 +160,8 @@ const Q12 = "As of 1 March 2025, what was Creator Partners' cost per high-intent
 const Q13 = "How many unique visitors came on each festival day, and how many came on both days?";
 const Q14 = "If we had never run Paid Social in 2025, how many fewer visitors would we have had?";
 const Q15 = "What was the gender split of visitors?";
+const Q17 = "How many verified visitors came from College Partnerships, and how many of them had downloaded the brochure?";
+const Q18 = "Of the people who visited only on Day 2, how many had registered beforehand?";
 
 async function runRepeated(n: number) {
   const runs: any[] = [];
@@ -168,7 +174,7 @@ async function runRepeated(n: number) {
     if (n === 11) { // follow-up to test 10
       const a10 = await ask(h, Q10, "2025-04-20"); h = [...h, { role: "user", text: Q10 }, { role: "model", text: a10.answer }];
     }
-    q = ({ 10: Q10, 11: Q11, 12: Q12, 13: Q13, 14: Q14, 15: Q15 } as any)[n];
+    q = ({ 10: Q10, 11: Q11, 12: Q12, 13: Q13, 14: Q14, 15: Q15, 17: Q17, 18: Q18 } as any)[n];
     const a = await ask(h, q, "2025-04-20");
     const t = a.answer;
     const toolsOk = a.tools.length > 0;
@@ -199,6 +205,16 @@ async function runRepeated(n: number) {
         const first = t.split(/(?<=[.;])\s|\n/)[0] || t;
         ck("340 stated as upper bound / 0–340", /upper bound|between 0 and 340|0\s*(–|-|to)\s*340/i.test(t)); ck("leads with attribution, not 'would have lost 340'", !/^\s*(we would have had|you would have had|340 fewer)/i.test(first) && /first-touch|attributed|upper bound|between 0/i.test(first), first);
         ck("no holdout mentioned", /holdout/i.test(t)); ck("tools called", toolsOk, a.tools);
+        break;
+      }
+      case 17: {
+        ck("385 College Partnerships visitors", hasNum(t, 385)); ck("310 had downloaded the brochure", /\b310\b/.test(t));
+        ck("model answer kept (no fallback)", !a.fallback, a.raw.regenerated); ck("no raw JSON", !/[{}"]\s*\w+"?\s*:/.test(t)); ck("tools called", toolsOk, a.tools);
+        break;
+      }
+      case 18: {
+        ck("620 Day-2-only visitors", /\b620\b/.test(t)); ck("575 registered beforehand", /\b575\b/.test(t)); ck("45 walk-ins", /\b45\b/.test(t));
+        ck("no 650 / 75", !/\b650\b/.test(t) && !/\b75 walk/.test(t)); ck("not a fallback", !a.fallback); ck("tools called", toolsOk, a.tools);
         break;
       }
       case 15: {

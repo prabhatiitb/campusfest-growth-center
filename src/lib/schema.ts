@@ -150,7 +150,8 @@ CREATE OR REPLACE VIEW v_people_external AS
   SELECT * FROM people WHERE person_type = 'external';
 CREATE OR REPLACE VIEW v_visits_external AS
   SELECT c.event_id, c.person_id, c.registration_id, c.campaign_id, c.occurred_at,
-         to_char((c.occurred_at AT TIME ZONE 'UTC') + interval '5 hours 30 minutes', 'YYYY-MM-DD') AS visit_day_ist, c.source
+         to_char((c.occurred_at AT TIME ZONE 'UTC') + interval '5 hours 30 minutes', 'YYYY-MM-DD') AS visit_day_ist, c.source,
+         NOT EXISTS (SELECT 1 FROM v_registrations r WHERE r.person_id = c.person_id) AS is_walk_in
   FROM v_checkins c JOIN people p ON p.person_id = c.person_id
   WHERE c.result = 'admitted' AND c.verification = 'verified' AND p.person_type = 'external';
 CREATE OR REPLACE VIEW v_registrations_external AS

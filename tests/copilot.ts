@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat, crossCheck, hasFigures, isCounterfactual } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -81,7 +81,7 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   ok("falls back to next model on 503", fb.text === "fallback answer" && fb.model === "gemini-3.6-flash" && calls.filter((c) => c === "gemini-3.5-flash-lite").length === 2, { fb, calls });
   (globalThis as any).fetch = async () => ({ ok: false, status: 503, text: async () => "busy" });
   const allBusy = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
-  ok("all models busy → deterministic figures, not a bare error", /couldn't get a verified answer/.test(allBusy.text) && /Nisha Rao|confirmed/.test(allBusy.text) && (allBusy as any).fallback === true, allBusy.text);
+  ok("all models busy → deterministic figures, not a bare error", /didn't give an answer in time/.test(allBusy.text) && /confirmed/.test(allBusy.text) && !/[{}]/.test(allBusy.text) && (allBusy as any).fallback === true, allBusy.text);
   (globalThis as any).fetch = async () => ({ ok: false, status: 400, text: async () => '{"error":{"message":"API key not valid"}}' });
   let keyErr = ""; try { await chat([], "hello", { as_of: "2025-02-15", page: "Overview" }); } catch (e: any) { keyErr = e.message; }
   ok("bad key → clear error", /rejected the API key/.test(keyErr), keyErr);
@@ -110,8 +110,35 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   ok("past 80% of budget → forced answer (mode NONE)", late.text === "late answer from gathered data" && modes[1] === "NONE", { late: late.text, modes });
   (globalThis as any).fetch = async (_u: string, init: any) => { await new Promise((r, j) => { const t = setTimeout(r, 5000); init.signal?.addEventListener("abort", () => { clearTimeout(t); const e: any = new Error("aborted"); e.name = "AbortError"; j(e); }); }); return { ok: true, json: async () => ({}) }; };
   const hung = await chat([], "Which owner has the highest cost per confirmed?", { as_of: "2025-04-20", page: "Overview" });
-  ok("model hangs → deterministic figures within budget", /couldn't get a verified answer/.test(hung.text) && /Nisha Rao: ₹75,000 spend, 475 confirmed \(₹158\/confirmed\)/.test(hung.text) && (hung as any).ms < 10000, hung.text);
+  ok("model hangs → deterministic figures within budget", /didn't give an answer in time/.test(hung.text) && /Nisha Rao: ₹75,000 spend, 475 confirmed \(₹158\/confirmed\)/.test(hung.text) && (hung as any).ms < 10000, hung.text);
   delete process.env.COPILOT_BUDGET_MS;
+  // ---- bug 1: numeric strings from SQL; filtered subsets are not totals ----
+  const cpSql = "SELECT count(DISTINCT v.person_id) AS visitors, count(DISTINCT i.person_id) AS brochure_downloads FROM v_visits_external v JOIN v_registrations_external r ON r.person_id = v.person_id LEFT JOIN v_interactions_external i ON i.person_id = v.person_id AND i.event_type = 'brochure_download' WHERE r.campaign_id = 'C04'";
+  const cp = await runTool("run_readonly_sql", { sql: cpSql }, { as_of: "2025-04-20" }, []);
+  ok("bug1: SQL counts are numbers (385 / 310), no false mismatch", cp.rows[0].visitors === 385 && cp.rows[0].brochure_downloads === 310 && cp.cross_check.mismatches.length === 0, cp);
+  const strRes = await crossCheck({ row_count: 1, rows: [{ visitors: 385, brochure_downloads: "310" }] }, "2025-04-20", cpSql);
+  ok("bug1: numeric string accepted by cross-check", strRes.cross_check.mismatches.length === 0, strRes.cross_check);
+  ok("numbersIn handles Indian and Western separators", numbersIn("₹2,74,000 and 1,925 and 274,000 and 310").has(274000) && numbersIn("1,925").has(1925));
+  let k1 = 0;
+  (globalThis as any).fetch = async () => { k1++; const parts = k1 === 1 ? [{ functionCall: { name: "run_readonly_sql", args: { sql: cpSql } } }] : [{ text: "385 College Partnerships visitors; 310 of them had downloaded the brochure. (source: run_readonly_sql, as of 2025-04-20)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const b1: any = await chat([], "How many verified visitors came from College Partnerships, and how many of them had downloaded the brochure?", { as_of: "2025-04-20", page: "Overview" });
+  ok("bug1: the model's answer is kept (no fallback)", !b1.fallback && /385/.test(b1.text) && /310/.test(b1.text), b1);
+  // fallback is readable and relevant when Gemini fails after the tool call
+  let k2 = 0;
+  (globalThis as any).fetch = async () => { k2++; if (k2 === 1) return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "run_readonly_sql", args: { sql: cpSql } } }] } }] }) };
+    return { ok: false, status: 503, text: async () => "high demand" }; };
+  const b2: any = await chat([], "How many verified visitors came from College Partnerships, and how many of them had downloaded the brochure?", { as_of: "2025-04-20", page: "Overview" });
+  ok("fallback: plain sentence with the tool's figures, no JSON, no unrelated owners", b2.fallback && /385 visitors; 310 brochure downloads/.test(b2.text) && !/[{}"]/.test(b2.text) && !/Nisha|Arjun|Meera|Dev /.test(b2.text), b2.text);
+  // ---- bug 2: attendance segments and partition cross-check ----
+  const at2 = await runTool("get_attendance", { as_of: "2025-04-20" }, { as_of: "2025-04-20" }, []);
+  const sg = at2.visitor_segments;
+  ok("bug2: Day-2-only 620 = 575 registered + 45 walk-ins; Day-1-only 705; both 725", sg.day2_only.total === 620 && sg.day2_only.registered === 575 && sg.day2_only.walk_in === 45 && sg.day1_only.total === 705 && sg.both_days.total === 725 && at2.consistency.equals_total_unique && at2.consistency.walk_ins_sum === 125, sg);
+  const bad2 = await crossCheck({ row_count: 1, rows: [{ day2_only: 650, registered: 575, walk_ins: 75 }] }, "2025-04-20", "WITH p AS (SELECT person_id FROM v_visits_external GROUP BY 1) SELECT 1");
+  ok("bug2: 650 / 75 flagged against the canonical partition; 575 accepted", bad2.cross_check.mismatches.map((m: any) => m.query_value).sort().join() === "650,75", bad2.cross_check.mismatches);
+  const sqlD2 = "WITH p AS (SELECT person_id, bool_or(visit_day_ist = '2025-04-12') AS d1, bool_or(visit_day_ist = '2025-04-13') AS d2, bool_and(is_walk_in) AS walk FROM v_visits_external GROUP BY 1) SELECT count(*) FILTER (WHERE d2 AND NOT d1) AS day2_only, count(*) FILTER (WHERE d2 AND NOT d1 AND NOT walk) AS registered, count(*) FILTER (WHERE d2 AND NOT d1 AND walk) AS walk_ins FROM p";
+  const good2 = await runTool("run_readonly_sql", { sql: sqlD2 }, { as_of: "2025-04-20" }, []);
+  ok("bug2: SQL on v_visits_external.is_walk_in gives 620 / 575 / 45, no mismatch", good2.rows[0].day2_only === 620 && good2.rows[0].registered === 575 && good2.rows[0].walk_ins === 45 && good2.cross_check.mismatches.length === 0, good2);
   // ---- A: figures without a tool call → discarded, regenerated with mode ANY ----
   const modesA: string[] = [];
   (globalThis as any).fetch = async (_u: string, init: any) => { const b = JSON.parse(init.body); modesA.push(b.toolConfig.functionCallingConfig.mode);
@@ -125,7 +152,7 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   // ---- A: regeneration also ungrounded → deterministic figures ----
   (globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "It was ₹144." }] } }] }) });
   const rb: any = await chat([], "What was Creator Partners' cost per lead?", { as_of: "2025-04-20", page: "Overview" });
-  ok("A: double failure → deterministic fallback", rb.fallback === true && /couldn't get a verified answer/.test(rb.text), rb.text);
+  ok("A: double failure → deterministic fallback", rb.fallback === true && /couldn't verify the model's wording/.test(rb.text) && /Creator Partners: ₹59,000 spend/.test(rb.text), rb.text);
   // ---- E: counterfactual stated as fact → regenerate → deterministic template ----
   let ke = 0;
   (globalThis as any).fetch = async () => { ke++; const parts = ke % 2 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20" } } }] : [{ text: "We would have had 340 fewer visitors. (source: get_snapshot)" }];

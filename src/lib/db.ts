@@ -14,7 +14,9 @@ async function makeDriver(): Promise<Driver> {
   const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
   if (url) {
     const postgres = (await import("postgres")).default;
-    const sql = postgres(url, { max: 3, prepare: false, idle_timeout: 20, ssl: url.includes("localhost") ? false : "require", onnotice: () => {} });
+    const sql = postgres(url, { max: 3, prepare: false, idle_timeout: 20, ssl: url.includes("localhost") ? false : "require", onnotice: () => {},
+      // COUNT/SUM return bigint (OID 20); parse to JS numbers (all counts here are far below 2^53)
+      types: { bigint: { to: 20, from: [20], serialize: (x: any) => String(x), parse: (x: string) => Number(x) } } as any });
     const query: Q = async (text, params = []) => (await sql.unsafe(text, params as any[])) as unknown as Row[];
     return {
       query,
