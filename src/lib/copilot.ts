@@ -101,7 +101,10 @@ If a question needs a field that is not in the data, reply IMMEDIATELY WITHOUT c
 
 NUMBERS RULE: every figure in your answer must come from a tool you call in THIS turn. Never reuse numbers from earlier turns — for follow-ups, call the tool again (with the date the user asked for). "(source: …)" may name only tools you called in this turn.
 
-CAUSAL AND COUNTERFACTUAL QUESTIONS ("did X increase / cause / drive Y?", "if we had never…", "without X…", "would have…", "what if we hadn't…"): for engagement use engagement_vs_showup; for a channel use get_snapshot. For a counterfactual about a channel, LEAD with: "<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels." Never state N as the number lost. Then suggest a 2027 geo holdout (randomly hold the channel out of some colleges/areas) to measure it. Report the observed comparison with both rates and sample sizes (e.g. 77.2% of n=626 vs 76.9% of n=1,874), state whether there was randomisation or a holdout (2025 had neither), and never claim causation without one. Say what test would answer it (e.g. a randomised holdout in 2027).
+EXCLUSION FILTERS vs COUNTERFACTUALS: "without X", "excluding X", "except X", "minus X" next to a metric (cost, ₹/visitor, rate, show-up, spend) is an EXCLUSION FILTER — call get_snapshot with exclude_campaign_ids and report the recomputed metric. Only a question about a hypothetical past outcome ("would have…", "if we had (never/not)…", "had we not…", "if we hadn't…", "what would have happened if…") is a counterfactual.
+MULTI-PART QUESTIONS: answer every part, in order (e.g. "which campaigns does X own, and what is her ₹/visitor without Y?" → list the campaigns X owns, then the recomputed figure).
+
+CAUSAL AND COUNTERFACTUAL QUESTIONS ("did X increase / cause / drive Y?", "if we had never…", "would have…", "what if we hadn't…"): for engagement use engagement_vs_showup; for a channel use get_snapshot. For a counterfactual about a channel, LEAD with: "<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels." Never state N as the number lost. Then suggest a 2027 geo holdout (randomly hold the channel out of some colleges/areas) to measure it. Report the observed comparison with both rates and sample sizes (e.g. 77.2% of n=626 vs 76.9% of n=1,874), state whether there was randomisation or a holdout (2025 had neither), and never claim causation without one. Say what test would answer it (e.g. a randomised holdout in 2027).
 
 SPEND GATE: the ₹150 gate applies only to NEW spend: (new spend − old spend on the same channels) ÷ extra visitors. A budget-neutral reallocation (moving money between channels) adds ₹0 of spend, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply. Never divide the moved amount by the visitor change.
 
@@ -407,13 +410,25 @@ export function hasFigures(t: string) {
     .replace(/T\s?[−-]\s?\d+/g, " ");
   return /₹\s?\d|\d\s?%|\d\.\d|\b\d{1,3}(,\d{2,3})+\b|\b\d{2,}\b/.test(s);
 }
-export const isCounterfactual = (q: string) =>
-  /\b(if (we|they|it) (had )?(never|not|hadn['’]t|didn['’]t|stopped|dropped|cut)|had we (not|never)|what if we hadn['’]t|would (we )?have (had|got|lost|seen)|without (running|the|any|paid|creator|referral|campus|college|community|organic|student|nurture)|never (ran|run))\b/i.test(q);
+// Counterfactual = a hypothetical PAST outcome. "without / excluding / except / minus X" next to a metric is an exclusion filter.
+const STRONG_CF = /\b(would (we |it |they |you )?(have|’ve|'ve)\b|if (we|they|you) had (never|not)\b|had (we|they) (not|never)\b|if (we|they|you) hadn['’]t\b|what would (have )?happen(ed)? if\b|if (we|they) had(n['’]t)? (run|spent|used|launched|done)\b)/i;
+const EXCLUSION = /\b(without|excluding|exclude|except|minus|leaving out|leave out|other than|apart from|ex\.)\s+(the\s+)?[\w₹-]/i;
+const METRIC = /\b(cost|₹|rate|per (visitor|lead|registration|confirmed)|show-?up|spend|cpv|cpl|figure|average|total|intent)\b|₹/i;
+export type QKind = "counterfactual" | "exclusion" | "unsure" | "plain";
+export function classifyQuestion(q: string): QKind {
+  if (STRONG_CF.test(q)) return "counterfactual";
+  if (EXCLUSION.test(q) && METRIC.test(q)) return "exclusion";
+  if (EXCLUSION.test(q) || /\bif we (never|didn['’]t|stopped|dropped|cut)\b/i.test(q)) return "unsure";
+  return "plain";
+}
+export const isCounterfactual = (q: string) => classifyQuestion(q) === "counterfactual";
+const EXCLUSION_NOTE = "\n\nSERVER NOTE: \"without / excluding / except X\" in this question is an EXCLUSION FILTER on a metric, not a counterfactual. Call get_snapshot with exclude_campaign_ids for X and report the recomputed metric. Do NOT use the counterfactual / upper-bound template.";
+const UNSURE_NOTE = "\n\nSERVER NOTE: decide from the wording. If it asks what WOULD HAVE happened in 2025 without a channel, use the counterfactual policy (N first-touch-attributed visitors is an upper bound; true loss 0–N). If it asks for a metric with a campaign left out, it is an exclusion filter: call get_snapshot with exclude_campaign_ids.";
 const COUNTERFACTUAL_NOTE = "\n\nSERVER NOTE: this is a COUNTERFACTUAL question, so the causal policy applies. Call get_snapshot, then LEAD with \"<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels.\" N is an upper bound, never the loss. Then suggest a 2027 geo holdout.";
 
 /** Every number written in the text, with thousands separators (Indian or Western) removed. */
 export const numbersIn = (t: string) => new Set([...t.matchAll(/\d[\d,]*(?:\.\d+)?/g)].map((m) => Number(m[0].replace(/,/g, ""))).filter((n) => !Number.isNaN(n)));
-type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch" | "unsupported_figure" | "owner_pairing"; detail: string; values?: number[]; sentences?: string[] };
+type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch" | "unsupported_figure" | "owner_pairing" | "incomplete"; detail: string; values?: number[]; sentences?: string[] };
 
 // ---- owner ↔ campaign pairings stated in an answer must match the data ----
 export type Ownership = { owners: { name: string; first: string; campaigns: { id: string; name: string; aliases: string[] }[] }[]; campaigns: { id: string; name: string; aliases: string[] }[] };
@@ -482,8 +497,33 @@ function unsupportedRupees(text: string, nums: Set<number>) {
   const derived = (v: number) => supported.some((a) => supported.some((b) => Math.abs(Math.abs(a - b) - v) <= 1 || Math.abs(a + b - v) <= 1));
   return all.filter((v) => !near(v) && !derived(v));
 }
+// Parts of a multi-part question that the answer does not address (named owners/campaigns missing, a requested figure missing, an ownership list missing).
+export function missingParts(question: string, answer: string, own?: Ownership): string[] {
+  const parts = question.split(/\?|;|,?\s+\band\b\s+(?=(?:what|how|which|who|when|did|does|do|is|was|are|were|her|his|its|their|then|also)\b)/i).map((x) => x.trim()).filter((x) => x.length > 8);
+  if (parts.length < 2) return [];
+  const a = answer.toLowerCase();
+  const miss: string[] = [];
+  for (const part of parts) {
+    const pl = part.toLowerCase();
+    const reasons: string[] = [];
+    if (own) {
+      for (const o of own.owners) if (new RegExp(`\\b(${o.name}|${o.first})\\b`, "i").test(part) && !new RegExp(`\\b(${o.name}|${o.first}|she|he|her|his)\\b`, "i").test(answer)) reasons.push(`no mention of ${o.name}`);
+      const ownQ = /\b(own|owns|owned|manage|manages|responsible)\b/i.test(part) && /\b(which|what)\b[^?]*\b(campaigns?|channels?)\b/i.test(part);
+      if (ownQ) {
+        const o = own.owners.find((x) => new RegExp(`\\b(${x.name}|${x.first})\\b`, "i").test(question));
+        if (o && !o.campaigns.every((c) => a.includes(c.name.toLowerCase()) || a.includes(c.id.toLowerCase()))) reasons.push(`does not list all campaigns ${o.name} owns`);
+      }
+    }
+    if (/\b(how many|how much|cost|rate|₹|spend|per visitor|show-?up|number of|percentage|share)\b/i.test(pl) && !hasFigures(answer)) reasons.push("no figure given");
+    if (reasons.length) miss.push(`"${part}": ${reasons.join(", ")}`);
+  }
+  return miss;
+}
+
 function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[], own?: Ownership): Problem[] {
   const out: Problem[] = [];
+  const mp = missingParts(question, text, own);
+  if (mp.length) out.push({ kind: "incomplete", detail: `parts not answered: ${mp.join("; ")}` });
   if (own) { const ob = ownershipErrors(text, own); if (ob.length) out.push({ kind: "owner_pairing", detail: `owner–campaign pairing contradicts the data: ${ob.map((x) => `"${x.slice(0, 90)}"`).join("; ")}`, sentences: ob }); }
   if (hasFigures(text) && called.size === 0) out.push({ kind: "no_tools", detail: "figures stated without any tool call in this turn" });
   for (const m of text.matchAll(/sources?\s*:\s*([^)\n]*)/gi)) {
@@ -518,6 +558,7 @@ const CORRECTION: Record<Problem["kind"], string> = {
   counterfactual: "Your previous draft stated a counterfactual as fact. Follow the counterfactual policy exactly: N first-touch-attributed visitors is an UPPER BOUND; the true loss is between 0 and N; no holdout in 2025; suggest a 2027 geo holdout.",
   gate: "Your previous draft applied the ₹150 gate to a budget-neutral move. Incremental spend is ₹0, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply.",
   total_mismatch: "Your previous draft presented a SQL total that contradicts the engine's canonical figure. Report the canonical figure and flag the discrepancy.",
+  incomplete: "Your previous draft did not answer every part of the question. Answer each part in order, using tools for every figure.",
   owner_pairing: "Your previous draft paired an owner with a campaign incorrectly. Owner ↔ campaign facts come only from campaigns_owned in get_snapshot's owner rows. When a campaign is excluded, say it was excluded from the figure, not that the owner doesn't own it.",
   unsupported_figure: "Your previous draft stated a ₹ figure that is not in the tool results (you computed it yourself). Quote only figures that the tools returned; if a figure you want isn't there, say so or call a tool that returns it.",
 };
@@ -554,7 +595,8 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   const BUDGET_MS = budget(), FALLBACK_AT = 0.8 * BUDGET_MS; // past 80%: no more tools, answer from what was gathered
   const gathered: { name: string; args: any; result: any }[] = [];
   const attempts: { model: string; status: string; ms: number }[] = []; // diagnostics: every Gemini call
-  const counterfactual = isCounterfactual(message);
+  const qkind = classifyQuestion(message);
+  const counterfactual = qkind === "counterfactual";
 
   const body = (spec: ModelSpec, c: any[], mode: "AUTO" | "ANY" | "NONE", extra: string) => ({
     systemInstruction: { parts: [{ text: systemPrompt(ctx) + extra + (mode === "NONE" ? "\n\nANSWER NOW from the tool results above; do not call tools. If something you needed is missing, say what is missing." : "") }] },
@@ -645,7 +687,7 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   };
 
   emit({ type: "status", text: "Thinking…" });
-  const baseExtra = counterfactual ? COUNTERFACTUAL_NOTE : "";
+  const baseExtra = qkind === "counterfactual" ? COUNTERFACTUAL_NOTE : qkind === "exclusion" ? EXCLUSION_NOTE : qkind === "unsure" ? UNSURE_NOTE : "";
   const regenerated: string[] = [];
   let out = await runModels(false, baseExtra);
   let problems: Problem[] = [];
@@ -662,7 +704,8 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
     out = await runModels(force, baseExtra + "\n\nCORRECTION: " + [...new Set(problems.map((p) => CORRECTION[p.kind]))].join(" ") + ownLine);
   }
   // a grounded answer whose only fault is a self-computed ₹ figure: remove that figure rather than discard the answer
-  if (out && problems.length && problems.every((p) => p.kind === "unsupported_figure" || p.kind === "owner_pairing")) {
+  if (out && problems.length && problems.every((p) => p.kind === "unsupported_figure" || p.kind === "owner_pairing" || p.kind === "incomplete")) {
+    // soft or strippable problems after one regeneration: keep the grounded answer (never swap in a template)
     const vals = problems.flatMap((p) => p.values || []);
     const badS = new Set(problems.flatMap((p) => p.sentences || []));
     let t = out.text;

@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn, loadOwnership, ownershipErrors } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn, loadOwnership, ownershipErrors, classifyQuestion, missingParts } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -154,6 +154,29 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
     return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
   const r4: any = await chat([], "What is Arjun Verma's cost per visitor if we exclude Organic Search?", { as_of: "2025-04-20", page: "Overview" });
   ok("ownership error regenerated, then that sentence removed; ₹274 kept", /₹274/.test(r4.text) && !/not part of/.test(r4.text) && r4.regenerated.some((x: string) => /owner_pairing/.test(x)), r4.text);
+  // ---- counterfactual vs exclusion filter; multi-part answers ----
+  const cq = (q: string) => classifyQuestion(q);
+  ok("classify: exclusion filters are not counterfactuals",
+    cq("Which campaigns does Nisha Rao own, and what is her cost per visitor without Community Groups?") === "exclusion" && cq("What is Arjun's cost per visitor excluding Organic Search?") === "exclusion" && cq("Show-up rate except Paid Social?") === "exclusion",
+    [cq("Which campaigns does Nisha Rao own, and what is her cost per visitor without Community Groups?")]);
+  ok("classify: hypothetical past outcomes are counterfactuals",
+    cq("If we had never run Community Groups in 2025, how many fewer visitors?") === "counterfactual" && cq("If we had never run Paid Social in 2025, how many fewer visitors would we have had?") === "counterfactual" && cq("What would have happened if we hadn't run creators?") === "counterfactual");
+  ok("classify: plain and unsure", cq("Move ₹15k from Ambassadors to Referrals") === "plain" && cq("How would things look without Paid Social?") === "unsure", [cq("How would things look without Paid Social?")]);
+  const mpq = "Which campaigns does Nisha Rao own, and what is her cost per visitor without Community Groups?";
+  ok("multi-part: template answer flagged as incomplete", missingParts(mpq, "Community Groups has 165 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 165.", own).length >= 1);
+  ok("multi-part: full answer passes", missingParts(mpq, "Nisha Rao owns Creator Partners (C03) and Community Groups (C07). Without Community Groups her cost per visitor is ₹59,000 ÷ 175 = ₹337.", own).length === 0);
+  let k5 = 0; const notes5: string[] = [];
+  (globalThis as any).fetch = async (_u: string, init: any) => { k5++; notes5.push(JSON.parse(init.body).systemInstruction.parts[0].text);
+    const parts = k5 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20" } } }]
+      : k5 === 2 ? [{ text: "Community Groups has 165 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 165. (source: get_snapshot)" }]
+      : k5 === 3 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20", exclude_campaign_ids: ["C07"] } } }]
+      : [{ text: "Nisha Rao owns Creator Partners (C03) and Community Groups (C07). Without Community Groups her cost per visitor is ₹59,000 ÷ 175 = ₹337. (source: get_snapshot)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const r5: any = await chat([], mpq, { as_of: "2025-04-20", page: "Overview" });
+  ok("exclusion question: no counterfactual template; incomplete answer regenerated; ₹337 + both campaigns", /₹337/.test(r5.text) && /Creator Partners/.test(r5.text) && !/first-touch-attributed/.test(r5.text) && /EXCLUSION FILTER/.test(notes5[0]) && r5.regenerated.some((x: string) => /incomplete/.test(x)) && !r5.fallback, { t: r5.text, reg: r5.regenerated });
+  const snap7 = await runTool("get_snapshot", { as_of: "2025-04-20", exclude_campaign_ids: ["C07"] }, { as_of: "2025-04-20" }, []);
+  const nis = snap7.owners.find((o: any) => o.owner === "Nisha Rao");
+  ok("engine: Nisha without Community Groups = ₹59,000 ÷ 175 = ₹337; owns C03 + C07", nis.spend_inr === 59000 && nis.visitors === 175 && nis.cost_per_visitor_inr === 337 && nis.campaigns_owned.join() === "Creator Partners (C03),Community Groups (C07)", nis);
   // ---- bug 2: attendance segments and partition cross-check ----
   const at2 = await runTool("get_attendance", { as_of: "2025-04-20" }, { as_of: "2025-04-20" }, []);
   const sg = at2.visitor_segments;

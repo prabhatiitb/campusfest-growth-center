@@ -36,6 +36,22 @@ export async function runCase(n: number, opts: { keep?: boolean; part?: number; 
     ];
     return { case: 19, pass: checks.every((c) => c.pass), latency_ms: a.latency_ms, model: a.model, regenerated: a.raw.regenerated || [], stripped: a.raw.stripped || null, tools: a.tools, attempts: a.attempts, answer: a.answer, checks };
   }
+  if (n === 20 || n === 21) { // exclusion filter vs counterfactual (29 Nov review), one run each
+    const q20 = "Which campaigns does Nisha Rao own, and what is her cost per visitor without Community Groups?";
+    const q21 = "If we had never run Community Groups in 2025, how many fewer visitors?";
+    const a = await ask([], n === 20 ? q20 : q21, "2025-04-20"); const t = a.answer;
+    const checks = n === 20 ? [
+      { name: "owns Creator Partners (C03)", pass: /Creator Partners/.test(t) }, { name: "owns Community Groups (C07)", pass: /Community Groups/.test(t) },
+      { name: "₹337 = ₹59,000 ÷ 175", pass: /₹\s?337\b/.test(t) && /59,000/.test(t) && /\b175\b/.test(t) },
+      { name: "not the counterfactual template", pass: !/first-touch-attributed|true loss/i.test(t) },
+      { name: "used exclude_campaign_ids C07", pass: a.tools.some((x: string) => x.includes("C07")) }, { name: "not a fallback", pass: !a.fallback },
+    ] : [
+      { name: "165 as upper bound / 0–165", pass: /upper bound|between 0 and 165|0\s*(–|-|to)\s*165/i.test(t) && /\b165\b/.test(t) },
+      { name: "no holdout mentioned", pass: /holdout/i.test(t) }, { name: "does not state 165 as the loss", pass: !/^\s*(we would have had|you would have had)?\s*165 fewer/i.test(t) },
+      { name: "tools called", pass: a.tools.length > 0 },
+    ];
+    return { case: n, pass: checks.every((c) => c.pass), question: a.question, latency_ms: a.latency_ms, model: a.model, fallback: a.fallback, regenerated: a.raw.regenerated || [], tools: a.tools, attempts: a.attempts, answer: t, checks };
+  }
   if (n === 99) { // same action as the "Restore original 2025 data" button (POST /api/reset {scope:"data"})
     await resetData("data"); const m = await svc.meta(); const f = (await getSnapshot("2025-04-20")).funnel_totals;
     return { case: 99, restored: true, meta: m, visitors: f.visitors, spend_inr: f.spend_inr, pass: m.audit_since_reset === 0 && m.edited_rows === 0 && f.visitors === 2050 && f.spend_inr === 274000 };
