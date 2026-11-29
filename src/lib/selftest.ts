@@ -9,7 +9,13 @@ type Check = { name: string; pass: boolean; detail?: any };
 const has = (t: string, ...xs: (string | RegExp)[]) => xs.every((x) => (typeof x === "string" ? t.replace(/\s+/g, " ").includes(x) : x.test(t)));
 const noTools = (r: any) => !r.trace?.length;
 
+// The Gemini key is on the free tier (per-minute request cap), so the harness spaces questions out.
+// The gap is NOT part of the measured latency.
+const PACE_MS = Number(process.env.SELFTEST_PACE_MS ?? 9000);
+let lastAsk = 0;
 async function ask(history: { role: "user" | "model"; text: string }[], question: string, as_of: string) {
+  const wait = lastAsk + PACE_MS - Date.now(); if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastAsk = Date.now();
   const t0 = Date.now();
   const r: any = await chat(history, question, { as_of, page: "Overview" });
   return { question, as_of, answer: r.text, latency_ms: Date.now() - t0, model: r.model, fallback: !!r.fallback, tools: (r.trace || []).map((t: any) => `${t.name}(${JSON.stringify(t.args || {})})`), drafts: r.drafts || [], attempts: (r.attempts || []).map((x: any) => `${x.model}:${x.status.slice(0, 40)}:${x.ms}ms`), raw: r };

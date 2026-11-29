@@ -14,6 +14,12 @@ const PER_CALL_MS = 12000;           // one slow model call must not eat the who
 export const MAX_TOOL_ROUNDS = 3;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Busy extends Error {}
+// Gemini's RetryInfo.retryDelay looks like "31s" or "1h28m7.19s"
+export function parseRetryDelay(t: string): number | null {
+  const m = t.match(/"retryDelay":\s*"([^"]+)"/); if (!m) return null;
+  let ms = 0; for (const [, v, u] of m[1].matchAll(/(\d+(?:\.\d+)?)(h|m(?!s)|s|ms)/g)) ms += Number(v) * (u === "h" ? 3600e3 : u === "m" ? 60e3 : u === "s" ? 1e3 : 1);
+  return ms || null;
+}
 const exhausted = new Map<string, number>(); // model → time its daily quota is expected back (this instance)
 const API = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
 
@@ -398,9 +404,8 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
       if (res.status === 400 && spec.thinking && /thinking/i.test(t)) { spec.thinking = spec.thinking === "minimal" ? "low" : null; attempt--; continue; } // level not supported → step up / drop
       if (res.status === 429) {
         // free-tier quotas: a daily cap means skip this model for a while; a per-minute cap means wait the server's retryDelay once
-        const perDay = /per ?day|PerDay|daily/i.test(t);
-        const delay = Number((t.match(/"retryDelay":\s*"(\d+(?:\.\d+)?)s"/) || [])[1] || 0) * 1000 || 2000;
-        if (perDay) { exhausted.set(spec.id, Date.now() + Math.min(delay || 3600e3, 3 * 3600e3)); throw new Busy(`${spec.id} daily quota`); }
+        const delay = parseRetryDelay(t) ?? 2000;
+        if (/per ?day|PerDay|daily/i.test(t) || delay >= 60000) { exhausted.set(spec.id, Date.now() + Math.min(delay, 3 * 3600e3)); throw new Busy(`${spec.id} quota (retry in ${Math.round(delay / 1000)} s)`); }
         const room = hardStop - elapsed() - 4000;
         if (attempt === 0 && delay <= room) { emit({ type: "status", text: `Gemini rate limit — retrying in ${Math.ceil(delay / 1000)} s…` }); await sleep(delay + 200); continue; }
         throw new Busy(`${spec.id} 429`);
