@@ -17,6 +17,7 @@ async function ask(history: { role: "user" | "model"; text: string }[], question
 const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 
 export async function runCase(n: number, opts: { keep?: boolean } = {}) {
+  if (n === 0) return pingModels();
   if (n >= 10 && n <= 15) return runRepeated(n);
   if (n === 16) return runVaried();
   const checks: Check[] = []; const turns: any[] = [];
@@ -199,7 +200,7 @@ async function runRepeated(n: number) {
         break;
       }
     }
-    runs.push({ run: r + 1, variant: pIdx < 0 ? "fresh chat" : `turn ${h.length / 2 + 1} of a conversation (prefix ${pIdx + 1}, UI date Final)`, pass: checks.every((c) => c.pass), latency_ms: a.latency_ms, model: a.model, fallback: a.fallback, regenerated: a.raw.regenerated || [], tools: a.tools, answer: t, checks });
+    runs.push({ run: r + 1, variant: pIdx < 0 ? "fresh chat" : `turn ${h.length / 2 + 1} of a conversation (prefix ${pIdx + 1}, UI date Final)`, pass: checks.every((c) => c.pass), latency_ms: a.latency_ms, model: a.model, fallback: a.fallback, regenerated: a.raw.regenerated || [], tools: a.tools, attempts: a.attempts, answer: t, checks });
   }
   return { case: n, pass: runs.every((r) => r.pass), max_latency_ms: Math.max(...runs.map((r) => r.latency_ms)), runs };
 }
@@ -241,10 +242,26 @@ async function runVaried() {
     if (!x.followUp) h = [];
     const a = await ask(h, x.q, x.as_of);
     const missing = x.expect.filter((e) => !(typeof e === "number" ? hasNum(a.answer, e) || a.answer.includes(String(e)) : a.answer.toLowerCase().includes(String(e).toLowerCase())));
-    results.push({ q: x.q, as_of: x.as_of, expected: x.expect, pass: missing.length === 0, missing, latency_ms: a.latency_ms, tools: a.tools, fallback: a.fallback, regenerated: a.raw.regenerated || [], answer: a.answer });
+    results.push({ q: x.q, as_of: x.as_of, expected: x.expect, pass: missing.length === 0, missing, latency_ms: a.latency_ms, tools: a.tools, fallback: a.fallback, regenerated: a.raw.regenerated || [], attempts: a.attempts, answer: a.answer });
     h = [...h, { role: "user", text: x.q }, { role: "model", text: a.answer }];
   }
   const lat = results.map((r) => r.latency_ms).sort((a, b) => a - b);
   return { case: 16, pass: results.every((r) => r.pass), passed: results.filter((r) => r.pass).length, of: results.length,
     latency_ms: { median: lat[Math.floor(lat.length / 2)], p90: lat[Math.ceil(lat.length * 0.9) - 1], max: lat[lat.length - 1] }, results };
+}
+
+// Case 0: one tiny request per model, to see quota / availability errors verbatim.
+async function pingModels() {
+  const key = process.env.GEMINI_API_KEY || "";
+  const out: any[] = [];
+  for (const id of ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]) {
+    const t0 = Date.now();
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${id}:generateContent?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with OK." }] }], generationConfig: { thinkingConfig: { thinkingLevel: /3\.8/.test(id) ? "low" : "minimal" } } }) });
+      const txt = await res.text();
+      out.push({ model: id, status: res.status, ms: Date.now() - t0, body: res.ok ? "ok" : txt.slice(0, 600) });
+    } catch (e: any) { out.push({ model: id, error: e.message, ms: Date.now() - t0 }); }
+  }
+  return { case: 0, models: out };
 }
