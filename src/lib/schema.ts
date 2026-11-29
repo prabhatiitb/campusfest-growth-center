@@ -141,11 +141,39 @@ CREATE OR REPLACE VIEW v_registration_history AS
   SELECT DISTINCT ON (history_id) * FROM registration_history ORDER BY history_id, row_id;
 CREATE OR REPLACE VIEW v_checkins AS
   SELECT DISTINCT ON (event_id) * FROM checkins ORDER BY event_id, row_id;
-CREATE OR REPLACE VIEW v_people_external AS
-  SELECT * FROM people WHERE person_type = 'external';
 CREATE OR REPLACE VIEW v_verified_admissions AS
   SELECT c.* FROM v_checkins c JOIN people p ON p.person_id = c.person_id
   WHERE c.result = 'admitted' AND c.verification = 'verified' AND p.person_type = 'external';
+
+-- Copilot-safe views: de-duplicated AND external people only. run_readonly_sql may read only these (+ campaigns, targets, event).
+CREATE OR REPLACE VIEW v_people_external AS
+  SELECT * FROM people WHERE person_type = 'external';
+CREATE OR REPLACE VIEW v_visits_external AS
+  SELECT c.event_id, c.person_id, c.registration_id, c.campaign_id, c.occurred_at,
+         to_char((c.occurred_at AT TIME ZONE 'UTC') + interval '5 hours 30 minutes', 'YYYY-MM-DD') AS visit_day_ist, c.source
+  FROM v_checkins c JOIN people p ON p.person_id = c.person_id
+  WHERE c.result = 'admitted' AND c.verification = 'verified' AND p.person_type = 'external';
+CREATE OR REPLACE VIEW v_registrations_external AS
+  SELECT r.registration_id, r.person_id, r.campaign_id, r.owner_id, r.registered_at
+  FROM v_registrations r JOIN people p ON p.person_id = r.person_id WHERE p.person_type = 'external';
+CREATE OR REPLACE VIEW v_registration_history_external AS
+  SELECT h.history_id, h.registration_id, h.person_id, h.campaign_id, h.status, h.effective_at, h.row_id
+  FROM v_registration_history h JOIN people p ON p.person_id = h.person_id WHERE p.person_type = 'external';
+CREATE OR REPLACE VIEW v_interactions_external AS
+  SELECT i.interaction_id, i.person_id, i.campaign_id, i.occurred_at, i.event_type, i.detail
+  FROM v_interactions i JOIN people p ON p.person_id = i.person_id WHERE p.person_type = 'external';
+CREATE OR REPLACE VIEW v_marketing_dedup AS
+  SELECT activity_id, activity_date, campaign_id, impressions, clicks, reported_reach, landing_page_sessions, registration_starts, marketing_spend_inr
+  FROM v_daily_marketing;
+
+CREATE OR REPLACE FUNCTION registration_status_external_as_of(ts timestamptz)
+RETURNS TABLE (registration_id text, person_id text, campaign_id text, status text, effective_at timestamptz)
+LANGUAGE sql STABLE AS $$
+  SELECT DISTINCT ON (h.registration_id) h.registration_id, h.person_id, h.campaign_id, h.status, h.effective_at
+  FROM v_registration_history_external h
+  WHERE h.effective_at <= ts
+  ORDER BY h.registration_id, h.effective_at DESC, h.row_id DESC
+$$;
 
 -- Latest full-state registration status on or before a timestamp (point-in-time; no future leakage).
 CREATE OR REPLACE FUNCTION registration_status_as_of(ts timestamptz)

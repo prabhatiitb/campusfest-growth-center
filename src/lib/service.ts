@@ -296,19 +296,34 @@ export async function dataHealth() {
 
 // ---------------- Read-only SQL for the Copilot ----------------
 const BLOCK = /\b(insert|update|delete|drop|alter|create|grant|revoke|truncate|copy|call|do|set|reset|vacuum|lock|listen|notify|prepare|execute|comment|security|pg_sleep|dblink|lo_import|lo_export)\b/i;
-const RAW = /\b(daily_marketing|interactions|registration_history|checkins|registrations)\b/i;
+// The Copilot's SQL may read ONLY these: de-duplicated, external-people-only views (+ people-free setup tables).
+export const SQL_ALLOW = ["v_people_external", "v_visits_external", "v_registrations_external", "v_registration_history_external",
+  "registration_status_external_as_of", "v_interactions_external", "v_marketing_dedup", "campaigns", "targets", "event"];
+let relNames: string[] | null = null;
+async function allRelationNames() {
+  if (relNames) return relNames;
+  const rows = await q(`SELECT c.relname AS n FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = 'public' AND c.relkind IN ('r','v','m','f','p')
+                        UNION SELECT p.proname FROM pg_proc p JOIN pg_namespace ns ON ns.oid = p.pronamespace WHERE ns.nspname = 'public'`);
+  relNames = rows.map((r: any) => String(r.n));
+  return relNames;
+}
 export async function readonlySql(sqlIn: string) {
   const sql = String(sqlIn || "").trim().replace(/;\s*$/, "");
   if (!/^(select|with)\b/i.test(sql)) throw new Error("Only a single SELECT/WITH query is allowed.");
   if (sql.includes(";")) throw new Error("Only one statement is allowed.");
   if (BLOCK.test(sql)) throw new Error("Query contains a blocked keyword.");
-  if (RAW.test(sql)) throw new Error("Query the de-duplicated views (v_daily_marketing, v_interactions, v_registrations, v_registration_history, v_checkins, v_verified_admissions) instead of raw tables, which contain import-retry duplicates.");
+  if (/\b(pg_\w+|information_schema|public\s*\.)/i.test(sql)) throw new Error("System catalogs and schema-qualified names are not allowed.");
+  const code = sql.replace(/'(?:[^']|'')*'/g, "''"); // ignore string literals when checking relation names
+  // a name counts as a relation reference unless it is only used as an alias ("AS people")
+  const refs = (n: string) => [...code.matchAll(new RegExp(`\\b${n}\\b`, "gi"))].some((m) => !/\bas\s+$/i.test(code.slice(0, m.index)));
+  const banned = (await allRelationNames()).filter((n) => !SQL_ALLOW.includes(n) && refs(n));
+  if (banned.length) throw new Error(`Not allowed: ${banned.join(", ")}. Read only the clean external-people views: ${SQL_ALLOW.join(", ")}.`);
   const d = await driver();
   return d.tx(async (qq) => {
     await qq(`SET TRANSACTION READ ONLY`);
     try { await qq(`SET LOCAL statement_timeout = '5s'`); } catch { /* not supported everywhere */ }
     const rows = await qq(`SELECT * FROM (${sql}) AS _copilot_q LIMIT 200`);
-    return { row_count: rows.length, rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : v]))) };
+    return { row_count: rows.length, rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) && /count|sum|total|n_|num|visit|regist|confirm|spend/i.test(k) ? Number(v) : v]))) };
   });
 }
 

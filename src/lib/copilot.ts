@@ -1,5 +1,5 @@
 import * as svc from "./service";
-import { aggregateOwners, engagementVsShowup } from "./engine";
+import { aggregateOwners, engagementVsShowup, attendanceByDay } from "./engine";
 import fieldGuide from "../../data/seed/field_guide.json";
 
 // ---------------- Model and time budget ----------------
@@ -29,6 +29,8 @@ export const TOOL_DECLARATIONS = [
     parameters: S("OBJECT", "", { properties: { as_of: DATE, exclude_campaign_ids: S("ARRAY", "Campaign ids to leave out, e.g. [\"C03\"]", { items: { type: "STRING" } }) } }) },
   { name: "engagement_vs_showup", description: "For 'did X increase turnout / show-up?' questions. Among confirmed registrants on the date: show-up rate and sample size for people who had an interaction of the given type vs those who did not, plus whether exposure was randomised or had a holdout.",
     parameters: S("OBJECT", "", { properties: { as_of: DATE, event_type: S("STRING", "Interaction type", { enum: ["nurture_email_sent", "nurture_email_opened", "nurture_email_clicked", "brochure_download", "event_question_submitted", "page_visit", "registration_start", "opted_out"] }), campaign_id: S("STRING", "Optional C01–C07") }, required: ["event_type"] }) },
+  { name: "get_attendance", description: "Festival attendance by day: unique verified external visitors per IST day, first-time visitors per day, returning visitors, walk-ins per day, visitors on both days, and the total unique. Use for any per-day / both-days / repeat-visit question — never SQL.",
+    parameters: S("OBJECT", "", { properties: { as_of: DATE } }) },
   { name: "simulate_plan", description: "What-if on the 2027 Mumbai plan model (calibrated on 2025 channel economics). To shift money between channels pass `moves` (e.g. ₹20,000 from C02 Paid Social to C05 Student Referrals); they are applied to the saved plan. Returns before vs after for Base and Stretch (unique visitors, ₹/visitor marketing-only and all-in incl. sponsor + ₹25k B4/B5 ops) and the changed channels. Nothing is saved.",
     parameters: S("OBJECT", "", { properties: {
       moves: S("ARRAY", "Budget shifts applied to the saved plan", { items: { type: "OBJECT", properties: { from_campaign_id: { type: "STRING" }, to_campaign_id: { type: "STRING" }, amount_inr: { type: "NUMBER" } }, required: ["from_campaign_id", "to_campaign_id", "amount_inr"] } }),
@@ -47,7 +49,7 @@ export const TOOL_DECLARATIONS = [
   { name: "list_tasks", description: "List execution tasks (owner, due date, status, linked bet/metric/campaign).", parameters: S("OBJECT", "", { properties: { status: S("STRING", "todo | in_progress | blocked | done"), owner_name: S("STRING", "Owner name") } }) },
   { name: "list_campaigns", description: "Campaign setup: id, name, channel, owner, status, audience, objective, planned dates.", parameters: S("OBJECT", "", { properties: {} }) },
   { name: "recent_changes", description: "Audit log of recent edits in the app (who changed what, when). Use when asked what changed or why numbers moved.", parameters: S("OBJECT", "", { properties: { limit: S("INTEGER", "Max rows (default 20)") } }) },
-  { name: "run_readonly_sql", description: "Run ONE read-only SELECT on the de-duplicated Postgres views, only when no other tool fits. Views: v_daily_marketing(activity_date, campaign_id, impressions, clicks, reported_reach, landing_page_sessions, registration_starts, marketing_spend_inr), v_people_external(person_id, person_name, first_seen_at, first_touch_source, first_campaign_id, owner_id), v_interactions(person_id, campaign_id, occurred_at, event_type, detail), v_registrations(registration_id, person_id, campaign_id, registered_at), v_registration_history(history_id, registration_id, status, effective_at), registration_status_as_of(ts timestamptz) → (registration_id, person_id, campaign_id, status, effective_at), v_checkins(event_id, person_id, registration_id, occurred_at, result, verification, source), v_verified_admissions, campaigns, targets, tasks, thresholds. Timestamps are timestamptz (IST +05:30). Count DISTINCT person_id, external people only. Max 200 rows.",
+  { name: "run_readonly_sql", description: "LAST RESORT: one read-only SELECT, only when no other tool fits. It can read ONLY these clean views — every one is de-duplicated by stable ID and contains external people only (internal, staff and test people are already removed): v_people_external(person_id, person_name, first_seen_at, first_touch_source, first_campaign_id, owner_id); v_visits_external(event_id, person_id, registration_id, campaign_id, occurred_at, visit_day_ist, source) = admitted + verified check-ins only; v_registrations_external(registration_id, person_id, campaign_id, owner_id, registered_at); v_registration_history_external(history_id, registration_id, person_id, campaign_id, status, effective_at); registration_status_external_as_of(ts timestamptz) → latest status per registration on/before ts; v_interactions_external(interaction_id, person_id, campaign_id, occurred_at, event_type, detail); v_marketing_dedup(activity_id, activity_date, campaign_id, impressions, clicks, reported_reach, landing_page_sessions, registration_starts, marketing_spend_inr); plus campaigns, targets, event. Raw tables and any other view are rejected. Count DISTINCT person_id. Timestamps are timestamptz; IST = UTC+05:30. The result includes the engine's canonical totals for cross-checking. Max 200 rows.",
     parameters: S("OBJECT", "", { properties: { sql: S("STRING", "A single SELECT or WITH query") }, required: ["sql"] }) },
   { name: "get_data_dictionary", description: "Field guide for every source table and field, plus data-quality rules.", parameters: S("OBJECT", "", { properties: {} }) },
   { name: "draft_task", description: "Draft (NOT create) an execution task for the user to confirm in the UI. Use when the user asks to create/assign/schedule an action. Saved only if the user clicks Confirm.",
@@ -59,7 +61,7 @@ export const TOOL_DECLARATIONS = [
 ];
 
 const TOOL_LABEL: Record<string, string> = {
-  get_snapshot: "Reading funnel, channel and owner metrics…", engagement_vs_showup: "Comparing show-up for engaged vs not-engaged registrants…",
+  get_snapshot: "Reading funnel, channel and owner metrics…", get_attendance: "Reading attendance by festival day…", engagement_vs_showup: "Comparing show-up for engaged vs not-engaged registrants…",
   simulate_plan: "Running the 2027 plan model…", get_overview: "Reading the funnel overview…", get_channel_metrics: "Reading channel metrics…",
   get_owner_metrics: "Reading owner metrics…", get_signals: "Checking thresholds…", get_timeseries: "Reading the time series…", list_tasks: "Reading tasks…",
   list_campaigns: "Reading campaign setup…", recent_changes: "Reading the audit trail…", run_readonly_sql: "Running a read-only SQL query…",
@@ -90,7 +92,13 @@ DATA SCOPE. Available: ${DATA_SCOPE.available}.
 NOT in the data: ${DATA_SCOPE.missing.map(([m]) => m).join("; ")}.
 If a question needs a field that is not in the data, reply IMMEDIATELY WITHOUT calling any tool: "The data can't answer that: there is no <field> field." then one line suggesting the closest answerable question. Closest alternatives: ${DATA_SCOPE.missing.map(([m, a]) => `${m.split(/[,(/]/)[0].trim()} → ${a}`).join("; ")}.
 
-CAUSAL QUESTIONS ("did X increase / cause / drive Y?"): call engagement_vs_showup (or get_snapshot for channels). Report the observed comparison with both rates and sample sizes (e.g. 77.2% of n=626 vs 76.9% of n=1,874), state whether there was randomisation or a holdout (2025 had neither), and never claim causation without one. Say what test would answer it (e.g. a randomised holdout in 2027).
+NUMBERS RULE: every figure in your answer must come from a tool you call in THIS turn. Never reuse numbers from earlier turns — for follow-ups, call the tool again (with the date the user asked for). "(source: …)" may name only tools you called in this turn.
+
+CAUSAL AND COUNTERFACTUAL QUESTIONS ("did X increase / cause / drive Y?", "if we had never…", "without X…", "would have…", "what if we hadn't…"): for engagement use engagement_vs_showup; for a channel use get_snapshot. For a counterfactual about a channel, LEAD with: "<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels." Never state N as the number lost. Then suggest a 2027 geo holdout (randomly hold the channel out of some colleges/areas) to measure it. Report the observed comparison with both rates and sample sizes (e.g. 77.2% of n=626 vs 76.9% of n=1,874), state whether there was randomisation or a holdout (2025 had neither), and never claim causation without one. Say what test would answer it (e.g. a randomised holdout in 2027).
+
+SPEND GATE: the ₹150 gate applies only to NEW spend: (new spend − old spend on the same channels) ÷ extra visitors. A budget-neutral reallocation (moving money between channels) adds ₹0 of spend, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply. Never divide the moved amount by the visitor change.
+
+TOTALS: if run_readonly_sql returns a total (visitors, registrations, confirmed, identified, spend) that differs from its canonical_totals, do not present the query total as fact — report the canonical figure and flag the discrepancy. Use get_attendance for per-day attendance, never SQL.
 
 TOOLS: get_snapshot answers most questions in one call (campaign and owner tables carry spend, counts and unit costs). For a what-if on the 2027 plan, call simulate_plan with moves. If you need several tools, request them in the SAME turn (parallel). At most ${MAX_TOOL_ROUNDS} tool rounds.
 Definitions (applied in tools): duplicates removed by stable IDs; external people only; visitor = ≥1 admitted + verified check-in; walk-ins = visitors with no registration; show-up = confirmed registrants who visited ÷ confirmed; status = latest version on/before the date; high-intent lead = identified person who downloaded the brochure or asked a question, credited to their first campaign. Before 12 Apr 2025 show-up and ₹/visitor do not exist yet — say so and use intent rate / projection.
@@ -149,12 +157,32 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
     campaigns: snap.campaigns.filter((c) => !ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, channel: c.channel, owner: c.owner_name, ...metricRow(c) })),
     owners: owners.map((o: any) => ({ owner: o.owner_name, campaigns: o.campaigns, ...metricRow(o) })),
     excluded_campaign_ids: ex,
+    attendance_by_day: post ? (({ days, visited_on_all_days, total_unique_visitors }) => ({ days: days.map((d: any) => ({ day: d.day, label: d.label, unique_visitors: d.unique_visitors, first_time_visitors: d.first_time_visitors })), visited_on_both_days: visited_on_all_days, total_unique_visitors }))(attendanceByDay((await svc.context(asOfIn)).ix, snap.as_of)) : null,
     signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })) },
     notes: [
       "funnel_totals cover all campaigns plus walk-ins; visitors include walk-ins; show_up_pct = confirmed_who_visited ÷ confirmed (walk-ins excluded).",
       "campaign visitors = registered people credited to the campaign with a verified admission; ₹/visitor = spend ÷ those visitors.",
       post ? "Event has happened: show-up and ₹/visitor are actuals." : "Before the event (12 Apr 2025): show-up and ₹/visitor are null; use intent_rate_pct and projected visitors.",
     ],
+  };
+}
+
+// ₹150 gate applies only to NEW money: (new spend − old spend) ÷ extra visitors. Budget-neutral moves add ₹0, so it doesn't apply.
+function gateVerdict(p0: any, p1: any) {
+  const sum = (o: any) => Object.values(o || {}).reduce((a: number, b: any) => a + (Number(b) || 0), 0);
+  const incMkt = sum(p1.scenario.allocation) - sum(p0.scenario.allocation);
+  const incSponsor = sum(p1.scenario.sponsor) - sum(p0.scenario.sponsor);
+  const dBase = p1.base.unique_visitors - p0.base.unique_visitors, dStretch = p1.stretch.unique_visitors - p0.stretch.unique_visitors;
+  const neutral = incMkt === 0 && incSponsor === 0;
+  return {
+    incremental_spend_inr: { marketing: incMkt, sponsor: incSponsor },
+    budget_neutral: neutral,
+    net_visitors_gained: { base: dBase, stretch: dStretch },
+    new_average_cost_per_visitor_inr: { base_marketing: p1.base.cost_per_visitor, stretch_all_in: p1.stretch.cost_per_visitor_all_in },
+    spend_gate: neutral
+      ? { applies: false, reason: "Budget-neutral reallocation: incremental spend is ₹0, so the ₹150 gate does not apply. Judge it by net visitors gained and the new average ₹/visitor." }
+      : { applies: true, incremental_cost_per_extra_visitor_inr: dBase > 0 ? Math.round(incMkt / dBase) : null, passes: dBase > 0 ? incMkt / dBase <= 150 : false,
+          rule: "(new marketing spend − saved-plan spend) ÷ extra Base visitors ≤ ₹150" },
   };
 }
 
@@ -178,8 +206,33 @@ async function simulate(args: any) {
     delta_visitors: { base: p1.base.unique_visitors - p0.base.unique_visitors, stretch: p1.stretch.unique_visitors - p0.stretch.unique_visitors },
     changed_channels: changed.map((c: any) => { const b = p0.channels.find((x: any) => x.campaign_id === c.campaign_id)!; return { campaign_id: c.campaign_id, campaign: c.campaign_name, budget_before_inr: b.spend, budget_after_inr: c.spend, base_visitors_before: Math.round(b.visitors), base_visitors_after: Math.round(c.visitors), stretch_visitors_before: Math.round(b.stretch_visitors), stretch_visitors_after: Math.round(c.stretch_visitors) }; }),
     capacity_ceiling: p1.capacity_ceiling, over_capacity: p1.over_capacity,
-    gate_note: "Spend gate: an extra visitor should cost ≤₹150. Model assumption [A]: diminishing returns per channel (elasticity 0.85 peer, 0.6 paid, 0.5 organic).",
+    ...gateVerdict(p0, p1),
+    model_note: "Assumption [A]: diminishing returns per channel (elasticity 0.85 peer, 0.6 paid, 0.5 organic).",
   };
+}
+
+// Compare any total in a SQL result with the engine's canonical figure for the date; flag mismatches.
+const CANON: [string, RegExp][] = [["visitors", /visit|attend/i], ["registrations", /registr/i], ["confirmed", /confirm/i], ["identified", /identif|people|person/i], ["spend_inr", /spend|cost_total|budget_used/i]];
+export async function crossCheck(res: any, asOf: string) {
+  // SQL is not date-aware: a total is consistent if it matches the canonical figure on the selected date OR at the final date
+  const canonOf = async (d: string) => { const f = (await getSnapshot(d)).funnel_totals; return { visitors: f.visitors, registrations: f.registered, confirmed: f.confirmed, identified: f.identified, spend_inr: f.spend_inr } as Record<string, number>; };
+  const snap = { as_of: svc.clampDay(asOf) };
+  const canonical = await canonOf(asOf), finalC = await canonOf("2025-04-20");
+  const mismatches: any[] = [];
+  const rows: any[] = res.rows || [];
+  rows.slice(0, 10).forEach((row, i) => {
+    const isTotalRow = rows.length === 1 || Object.values(row).some((v) => typeof v === "string" && /^(total|all|overall)$/i.test(v));
+    for (const [col, v] of Object.entries(row)) {
+      if (typeof v !== "number") continue;
+      if (!(isTotalRow || /total|overall|unique|all_/i.test(col))) continue;
+      const hit = CANON.find(([, re]) => re.test(col));
+      if (!hit || !/total|overall|unique|count|sum|all|^n_|num/i.test(col + (isTotalRow ? " total" : ""))) continue;
+      if (/day|per_|by_|avg|rate|pct|share/i.test(col)) continue;
+      if (v !== canonical[hit[0]] && v !== finalC[hit[0]]) mismatches.push({ row: i, column: col, query_value: v, canonical: hit[0], canonical_value: snap.as_of === "2025-04-20" ? finalC[hit[0]] : canonical[hit[0]], canonical_final_value: finalC[hit[0]] });
+    }
+  });
+  return { ...res, canonical_totals: { as_of: snap.as_of, ...canonical }, canonical_totals_final: { as_of: "2025-04-20", ...finalC }, cross_check: { mismatches,
+    rule: mismatches.length ? "MISMATCH: a total in this query differs from the engine's canonical figure. Do not present the query total as fact; report the canonical figure and flag the discrepancy (likely missing a filter or a different definition)." : "No total contradicts the canonical figures." } };
 }
 
 async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: TaskDraft[]): Promise<any> {
@@ -204,7 +257,8 @@ async function runTool(name: string, args: any, ctx: { as_of: string }, drafts: 
     case "list_tasks": return svc.listTasks({ status: args?.status, owner_name: args?.owner_name });
     case "list_campaigns": return svc.listCampaigns();
     case "recent_changes": return svc.auditLog(Math.min(Number(args?.limit) || 20, 50));
-    case "run_readonly_sql": return forModel(await svc.readonlySql(args?.sql));
+    case "get_attendance": { const { ix, asOf: d } = await svc.context(asOf); return attendanceByDay(ix, d); }
+    case "run_readonly_sql": return crossCheck(forModel(await svc.readonlySql(args?.sql)), asOf);
     case "get_data_dictionary": return { fields: fieldGuide, not_in_dataset: DATA_SCOPE.missing.map(([m]) => m), rules: (await svc.dataHealth()).rules };
     case "draft_task": {
       const d: TaskDraft = { title: String(args?.title || "").slice(0, 200), description: String(args?.description || ""), owner_name: args?.owner_name || null,
@@ -226,7 +280,7 @@ const inrS = (v: number | null) => (v === null || v === undefined ? "—" : "₹
 async function fallbackAnswer(reason: string, gathered: { name: string; result: any }[], ctx: { as_of: string }) {
   let snap = gathered.find((g) => g.name === "get_snapshot")?.result;
   if (!snap) { try { snap = await getSnapshot(ctx.as_of); } catch { snap = null; } }
-  const lines = [`Gemini didn't finish in time (${reason}), so here are the figures I pulled without interpretation.`];
+  const lines = [`I couldn't get a verified answer from Gemini (${reason}), so here are the figures from the engine, without interpretation.`];
   const other = gathered.filter((g) => g.name !== "get_snapshot");
   for (const g of other) {
     if (g.name === "engagement_vs_showup") lines.push(`- ${g.result.event_type}: ${g.result.exposed.show_up_pct}% show-up (n=${g.result.exposed.n}) vs ${g.result.not_exposed.show_up_pct}% (n=${g.result.not_exposed.n}); not randomised, no holdout — no causal claim.`);
@@ -242,6 +296,70 @@ async function fallbackAnswer(reason: string, gathered: { name: string; result: 
   return lines.join("\n");
 }
 
+// ---------------- Answer validation (server-side, after every turn) ----------------
+const TOOL_NAMES = TOOL_DECLARATIONS.map((t) => t.name);
+const MONTH = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*";
+/** True if the text states a figure: ₹ amounts, percentages, decimals, grouped numbers or counts ≥ 10 (years, dates and ids ignored). */
+export function hasFigures(t: string) {
+  const s = t
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
+    .replace(new RegExp(`\\b\\d{1,2}(st|nd|rd|th)?\\s+${MONTH}\\b`, "gi"), " ")
+    .replace(new RegExp(`\\b${MONTH}\\s+\\d{1,2}\\b`, "gi"), " ")
+    .replace(/\b(19|20)\d{2}\b/g, " ")
+    .replace(/\b[A-Z]{1,2}\d{1,3}\b/g, " ")
+    .replace(/\b(day|turn|step|round|test|question|option|bet|wave|week|tier|top|phase)\s*\d+\b/gi, " ")
+    .replace(/T\s?[−-]\s?\d+/g, " ");
+  return /₹\s?\d|\d\s?%|\d\.\d|\b\d{1,3}(,\d{2,3})+\b|\b\d{2,}\b/.test(s);
+}
+export const isCounterfactual = (q: string) =>
+  /\b(if (we|they|it) (had )?(never|not|hadn['’]t|didn['’]t|stopped|dropped|cut)|had we (not|never)|what if we hadn['’]t|would (we )?have (had|got|lost|seen)|without (running|the|any|paid|creator|referral|campus|college|community|organic|student|nurture)|never (ran|run))\b/i.test(q);
+const COUNTERFACTUAL_NOTE = "\n\nSERVER NOTE: this is a COUNTERFACTUAL question, so the causal policy applies. Call get_snapshot, then LEAD with \"<Channel> has N first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and N, because some would likely have come via other channels.\" N is an upper bound, never the loss. Then suggest a 2027 geo holdout.";
+
+type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch"; detail: string };
+function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[]): Problem[] {
+  const out: Problem[] = [];
+  if (hasFigures(text) && called.size === 0) out.push({ kind: "no_tools", detail: "figures stated without any tool call in this turn" });
+  for (const m of text.matchAll(/sources?\s*:\s*([^)\n]*)/gi)) {
+    const named = TOOL_NAMES.filter((n) => new RegExp(`\\b${n}\\b`).test(m[1]));
+    const bad = named.filter((n) => !called.has(n));
+    if (bad.length) out.push({ kind: "bad_source", detail: `cites ${bad.join(", ")} which was not called in this turn` });
+  }
+  if (isCounterfactual(question) && !/upper bound|between 0 and|\b0\s*(–|-|to)\s*[\d,]+|not a causal|isn['’]t a causal|cannot (say|know) how many|true (loss|effect) is unknown/i.test(text))
+    out.push({ kind: "counterfactual", detail: "counterfactual answered as fact" });
+  const sim = gathered.filter((g) => g.name === "simulate_plan" && g.result?.budget_neutral);
+  if (sim.length && (/(exceed|fail|above|over|breach|violat|beyond)[^.]{0,60}(gate|₹\s?150)|(gate|₹\s?150)[^.]{0,40}(exceed|fail|not met|breach)|(marginal|incremental)[^.]{0,25}cost[^.]{0,30}₹\s?\d/i.test(text)) && !/gate (does ?n['’]?o?t|doesn['’]t|is not|isn['’]t) appl/i.test(text))
+    out.push({ kind: "gate", detail: "applied the ₹150 gate to a budget-neutral move" });
+  for (const g of gathered.filter((x) => x.name === "run_readonly_sql" && x.result?.cross_check?.mismatches?.length)) {
+    for (const mm of g.result.cross_check.mismatches) {
+      const canon = Number(mm.canonical_value).toLocaleString("en-IN"), wrong = Number(mm.query_value).toLocaleString("en-IN");
+      if (!text.includes(canon) || (text.includes(wrong) && !/discrepan|differ|mismatch|doesn['’]t match|does not match/i.test(text)))
+        out.push({ kind: "total_mismatch", detail: `SQL total ${wrong} ≠ canonical ${canon} (${mm.canonical})` });
+    }
+  }
+  return out;
+}
+const CORRECTION: Record<Problem["kind"], string> = {
+  no_tools: "Your previous draft stated figures without calling a tool in this turn. Call the right tool now and answer ONLY from its result.",
+  bad_source: "Your previous draft cited a tool you did not call. Call the tools you need now and cite only those.",
+  counterfactual: "Your previous draft stated a counterfactual as fact. Follow the counterfactual policy exactly: N first-touch-attributed visitors is an UPPER BOUND; the true loss is between 0 and N; no holdout in 2025; suggest a 2027 geo holdout.",
+  gate: "Your previous draft applied the ₹150 gate to a budget-neutral move. Incremental spend is ₹0, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply.",
+  total_mismatch: "Your previous draft presented a SQL total that contradicts the engine's canonical figure. Report the canonical figure and flag the discrepancy.",
+};
+
+// deterministic answers used when a regenerated answer still fails validation
+async function counterfactualFallback(question: string, ctx: { as_of: string }) {
+  const snap = await getSnapshot(ctx.as_of);
+  const ql = question.toLowerCase();
+  const c = snap.campaigns.find((x: any) => ql.includes(String(x.campaign).toLowerCase()) || ql.includes(String(x.channel || "").toLowerCase()) || ql.includes(String(x.campaign).toLowerCase().split(" ")[0]));
+  if (!c) return `This is a counterfactual, and 2025 had no holdout, so the data cannot say what would have happened. For any channel, its first-touch-attributed visitors are only an upper bound on the loss; the true effect is between 0 and that number. A 2027 geo holdout (randomly keeping the channel out of some colleges/areas) would measure it. (source: get_snapshot, as of ${snap.as_of})`;
+  const n = c.visitors.toLocaleString("en-IN");
+  return `${c.campaign} has ${n} first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and ${n}, because some would likely have come via other channels.\n- ${n} is an upper bound, not a causal estimate (spend ₹${c.spend_inr.toLocaleString("en-IN")}, ${c.confirmed} confirmed).\n- To measure it, run a 2027 geo holdout: randomly keep ${c.campaign} out of some colleges/areas and compare visitors per college. (source: get_snapshot, as of ${snap.as_of})`;
+}
+function gateFallback(sim: any) {
+  const b = sim.before, a = sim.after, mv = (sim.moves_applied || []).map((m: any) => `₹${Number(m.amount_inr).toLocaleString("en-IN")} from ${m.from_campaign_id} to ${m.to_campaign_id}`).join(", ");
+  return `Moving ${mv || "budget"} is budget-neutral (₹0 incremental spend), so the ₹150 spend gate doesn't apply — judge it by net visitors.\n- Base ${b.base.unique_visitors.toLocaleString("en-IN")} → ${a.base.unique_visitors.toLocaleString("en-IN")} (${sim.net_visitors_gained.base >= 0 ? "+" : ""}${sim.net_visitors_gained.base}); Stretch ${b.stretch.unique_visitors.toLocaleString("en-IN")} → ${a.stretch.unique_visitors.toLocaleString("en-IN")} (${sim.net_visitors_gained.stretch >= 0 ? "+" : ""}${sim.net_visitors_gained.stretch}).\n- Average ₹/visitor (Base, marketing): ₹${b.base.cost_per_visitor_marketing_inr} → ₹${a.base.cost_per_visitor_marketing_inr}. (source: simulate_plan)`;
+}
+
 export async function chat(history: ChatTurn[], message: string, ctx: { as_of: string; page: string }, onEvent?: (e: CopilotEvent) => void) {
   const key = process.env.GEMINI_API_KEY;
   const drafts: TaskDraft[] = []; const trace: ToolTrace[] = [];
@@ -254,22 +372,23 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   const BUDGET_MS = budget(), FALLBACK_AT = 0.8 * BUDGET_MS; // past 80%: no more tools, answer from what was gathered
   const gathered: { name: string; args: any; result: any }[] = [];
   const attempts: { model: string; status: string; ms: number }[] = []; // diagnostics: every Gemini call
+  const counterfactual = isCounterfactual(message);
 
-  const body = (spec: ModelSpec, c: any[], mustAnswer: boolean) => ({
-    systemInstruction: { parts: [{ text: systemPrompt(ctx) + (mustAnswer ? "\n\nANSWER NOW from the tool results above; do not call tools. If something you needed is missing, say what is missing." : "") }] },
+  const body = (spec: ModelSpec, c: any[], mode: "AUTO" | "ANY" | "NONE", extra: string) => ({
+    systemInstruction: { parts: [{ text: systemPrompt(ctx) + extra + (mode === "NONE" ? "\n\nANSWER NOW from the tool results above; do not call tools. If something you needed is missing, say what is missing." : "") }] },
     contents: c,
     tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-    toolConfig: { functionCallingConfig: { mode: mustAnswer ? "NONE" : "AUTO" } },
+    toolConfig: { functionCallingConfig: { mode } },
     generationConfig: { temperature: 0.2, ...(spec.thinking ? { thinkingConfig: { thinkingLevel: spec.thinking } } : {}) },
   });
-  const call = async (spec: ModelSpec, c: any[], mustAnswer: boolean, hardStop: number) => {
+  const call = async (spec: ModelSpec, c: any[], mode: "AUTO" | "ANY" | "NONE", extra: string, hardStop: number) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const remaining = hardStop - elapsed();
       if (remaining < 2500) throw new Busy("time budget used");
       const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), Math.min(PER_CALL_MS, remaining - 500));
       let res: Response; const c0 = Date.now();
       const note = (st: string) => attempts.push({ model: spec.id, status: st, ms: Date.now() - c0 });
-      try { res = await fetch(`${API(spec.id)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(spec, c, mustAnswer)), signal: ac.signal }); }
+      try { res = await fetch(`${API(spec.id)}?key=${encodeURIComponent(key)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body(spec, c, mode, extra)), signal: ac.signal }); }
       catch (e: any) { clearTimeout(timer); note(e?.name === "AbortError" ? "timeout" : "network"); if (e?.name === "AbortError") throw new Busy(`${spec.id} timed out`); throw new Busy(`${spec.id} network error`); }
       clearTimeout(timer);
       if (res.ok) { const j = await res.json(); note("200"); return j; }
@@ -283,55 +402,83 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
     throw new Busy(spec.id);
   };
   const textOf = (content: any) => content.parts.filter((p: any) => typeof p.text === "string" && !p.thought).map((p: any) => p.text).join("").trim();
-  // a new model cannot reuse another model's thought signatures, so it gets the gathered results as text
+  // a new model (or a regeneration) gets this turn's gathered results as text; thought signatures are model-specific
   const handoff = () => {
     const c = base.map((x) => ({ ...x, parts: [...x.parts] }));
     if (gathered.length) c[c.length - 1].parts.push({ text: `\n\n[Tool results already gathered this turn — use them, do not re-request]\n${JSON.stringify(gathered.map((g) => ({ tool: g.name, args: g.args, result: g.result })))}` });
     return c;
   };
-
   const busy: string[] = [];
-  let rounds = 0;
-  emit({ type: "status", text: "Thinking…" });
-  for (const spec of MODELS()) {
-    const contents = handoff();
-    try {
-      while (true) {
-        const late = elapsed() > FALLBACK_AT;
-        const mustAnswer = rounds >= MAX_TOOL_ROUNDS || late;
-        const j = await call(spec, contents, mustAnswer, late ? BUDGET_MS + 6000 : BUDGET_MS);
-        const content = j.candidates?.[0]?.content;
-        if (!content?.parts?.length) { if (mustAnswer) throw new Busy("empty answer"); return { text: "I couldn't produce an answer for that — please rephrase.", drafts, trace, model: spec.id, ms: elapsed() }; }
-        const calls = content.parts.filter((p: any) => p.functionCall);
-        if (!calls.length || mustAnswer) return { text: textOf(content) || "(no answer)", drafts: dedupe(drafts), trace, model: spec.id, ms: elapsed(), rounds, attempts };
-        rounds++;
-        contents.push(content); // keep the model turn verbatim (thought signatures)
-        const responses = await Promise.all(calls.map(async (p: any) => {
-          const { name, args } = p.functionCall;
-          emit({ type: "tool", name, label: TOOL_LABEL[name] || `Running ${name}…` });
-          const t0 = Date.now();
-          try {
-            const out = await runTool(name, args || {}, ctx, drafts);
-            trace.push({ name, args, ok: true, summary: summarize(out), ms: Date.now() - t0 });
-            gathered.push({ name, args, result: out });
-            return { functionResponse: { name, response: { result: out } } };
-          } catch (e: any) {
-            trace.push({ name, args, ok: false, summary: e.message, ms: Date.now() - t0 });
-            return { functionResponse: { name, response: { error: e.message } } };
-          }
-        }));
-        contents.push({ role: "user", parts: responses });
-        emit({ type: "status", text: "Writing the answer…" });
+  const runModels = async (forceTools: boolean, extra: string): Promise<{ text: string; model: string; rounds: number } | null> => {
+    let rounds = 0;
+    for (const spec of MODELS()) {
+      const contents = handoff();
+      let firstRound = true;
+      try {
+        while (true) {
+          const late = elapsed() > FALLBACK_AT;
+          const mustAnswer = rounds >= MAX_TOOL_ROUNDS || late;
+          const mode = mustAnswer ? "NONE" : forceTools && firstRound ? "ANY" : "AUTO";
+          const j = await call(spec, contents, mode, extra, late ? BUDGET_MS + 6000 : BUDGET_MS);
+          firstRound = false;
+          const content = j.candidates?.[0]?.content;
+          if (!content?.parts?.length) { if (mustAnswer) throw new Busy("empty answer"); return { text: "I couldn't produce an answer for that — please rephrase.", model: spec.id, rounds }; }
+          const calls = content.parts.filter((p: any) => p.functionCall);
+          if (!calls.length || mustAnswer) return { text: textOf(content) || "(no answer)", model: spec.id, rounds };
+          rounds++;
+          contents.push(content); // keep the model turn verbatim (thought signatures)
+          const responses = await Promise.all(calls.map(async (p: any) => {
+            const { name, args } = p.functionCall;
+            emit({ type: "tool", name, label: TOOL_LABEL[name] || `Running ${name}…` });
+            const t0 = Date.now();
+            try {
+              const out = await runTool(name, args || {}, ctx, drafts);
+              trace.push({ name, args, ok: true, summary: summarize(out), ms: Date.now() - t0 });
+              gathered.push({ name, args, result: out });
+              return { functionResponse: { name, response: { result: out } } };
+            } catch (e: any) {
+              trace.push({ name, args, ok: false, summary: e.message, ms: Date.now() - t0 });
+              return { functionResponse: { name, response: { error: e.message } } };
+            }
+          }));
+          contents.push({ role: "user", parts: responses });
+          emit({ type: "status", text: "Writing the answer…" });
+        }
+      } catch (e: any) {
+        if (!(e instanceof Busy)) throw e;
+        busy.push(e.message);
+        if (elapsed() > BUDGET_MS) break;
+        emit({ type: "status", text: "Switching to a backup model…" });
       }
-    } catch (e: any) {
-      if (!(e instanceof Busy)) throw e;
-      busy.push(e.message);
-      if (elapsed() > BUDGET_MS) break;
-      emit({ type: "status", text: "Switching to a backup model…" });
     }
+    return null;
+  };
+
+  emit({ type: "status", text: "Thinking…" });
+  const baseExtra = counterfactual ? COUNTERFACTUAL_NOTE : "";
+  const regenerated: string[] = [];
+  let out = await runModels(false, baseExtra);
+  let problems: Problem[] = [];
+  for (let pass = 0; out; pass++) {
+    const called = new Set(trace.filter((t) => t.ok).map((t) => t.name));
+    problems = validate(out.text, message, called, gathered);
+    if (!problems.length) return { text: out.text, drafts: dedupe(drafts), trace, model: out.model, ms: elapsed(), rounds: out.rounds, attempts, regenerated };
+    if (pass >= 1) break; // regeneration also failed → deterministic fallback
+    regenerated.push(...problems.map((p) => `${p.kind}: ${p.detail}`));
+    emit({ type: "status", text: "Re-checking the answer against live data…" });
+    const force = problems.some((p) => p.kind === "no_tools" || p.kind === "bad_source");
+    out = await runModels(force, baseExtra + "\n\nCORRECTION: " + [...new Set(problems.map((p) => CORRECTION[p.kind]))].join(" "));
   }
-  const reason = busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded";
-  return { text: await fallbackAnswer(reason, gathered, ctx), drafts, trace, model: null, busy, fallback: true, ms: elapsed(), attempts };
+  // deterministic fallback: never return an ungrounded or policy-breaking answer
+  let text: string;
+  const sim = gathered.find((g) => g.name === "simulate_plan" && g.result?.budget_neutral)?.result;
+  if (problems.some((p) => p.kind === "counterfactual") || (!out && counterfactual)) text = await counterfactualFallback(message, ctx);
+  else if (problems.some((p) => p.kind === "gate") && sim) text = gateFallback(sim);
+  else {
+    const reason = !out ? (busy.some((b) => /time|timed/.test(b)) ? "time limit" : "Gemini overloaded") : "its answer could not be verified against this turn's data";
+    text = await fallbackAnswer(reason, gathered, ctx);
+  }
+  return { text, drafts: dedupe(drafts), trace, model: out?.model ?? null, busy, fallback: true, ms: elapsed(), attempts, regenerated, unresolved: problems.map((p) => p.kind) };
 }
 
 // exported for tests

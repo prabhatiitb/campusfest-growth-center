@@ -1,7 +1,7 @@
 // Acceptance tests that run on the deployed server against the live database and the real Gemini API.
 // GET /api/selftest?case=1..9  → JSON with the question(s), answer, latency, tools used and pass/fail checks.
 // Case 8 edits one Paid Social marketing row (+₹10,000) and restores it exactly; case 9 deletes its test task unless keep=1.
-import { chat, getSnapshot, runTool } from "./copilot";
+import { chat, getSnapshot, runTool, hasFigures } from "./copilot";
 import * as svc from "./service";
 import { q, write } from "./db";
 
@@ -17,6 +17,8 @@ async function ask(history: { role: "user" | "model"; text: string }[], question
 const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 
 export async function runCase(n: number, opts: { keep?: boolean } = {}) {
+  if (n >= 10 && n <= 15) return runRepeated(n);
+  if (n === 16) return runVaried();
   const checks: Check[] = []; const turns: any[] = [];
   const ck = (name: string, pass: boolean, detail?: any) => checks.push({ name, pass, ...(pass ? {} : { detail }) });
   const Q1 = "Which owner has the highest cost per confirmed registrant?";
@@ -108,7 +110,7 @@ export async function runCase(n: number, opts: { keep?: boolean } = {}) {
       }
       break;
     }
-    default: throw new Error("case must be 1–9");
+    default: throw new Error("case must be 1–16");
   }
   const latency = turns.filter((t) => t.latency_ms).map((t) => t.latency_ms);
   return { case: n, pass: checks.every((c) => c.pass), max_latency_ms: latency.length ? Math.max(...latency.slice(n === 2 ? 1 : 0)) : null, checks, turns: turns.map((t) => (t.raw ? pub(t) : t)) };
@@ -123,4 +125,126 @@ export async function getRun(id: number) {
   const [r] = await q(`SELECT id, test_case, started_at::text AS started_at, finished_at::text AS finished_at, result FROM selftest_runs WHERE id = $1`, [id]);
   if (!r) return { error: "unknown run" };
   return { run: r.id, case: r.test_case, status: r.finished_at ? "done" : "running", started_at: r.started_at, finished_at: r.finished_at, result: typeof r.result === "string" ? JSON.parse(r.result) : r.result };
+}
+
+// ======================= Tests 10–16 (29 Nov review) =======================
+// Each of 10–15 runs 3 times: in a fresh chat and as the 3rd turn of two different conversations (UI date = Final).
+type Turn = { role: "user" | "model"; text: string };
+const PREFIXES = [
+  ["Which owner has the highest cost per confirmed registrant?", "What is Paid Social's cost per visitor?"],
+  ["How many people registered in total?", "Which campaign had the best show-up rate?"],
+  ["What's the total marketing spend?", "Did nurture emails increase turnout?"],
+];
+async function prefix(i: number) {
+  const h: Turn[] = [];
+  for (const q of PREFIXES[i]) { const a = await ask(h, q, "2025-04-20"); h.push({ role: "user", text: q }, { role: "model", text: a.answer }); }
+  return h;
+}
+const fmtN = (x: number) => x.toLocaleString("en-IN");
+const hasNum = (t: string, x: any) => { const s = String(x); const g = typeof x === "number" ? fmtN(x) : s; return t.includes(g) || t.includes(s); };
+const GATE_FAIL = /(exceed|fail|above|over|breach|violat|beyond)[^.]{0,60}(gate|₹\s?150)|(gate|₹\s?150)[^.]{0,40}(exceed|fail|not met|breach)/i;
+const Q10 = "Compare Campus Ambassadors and Student Referrals on show-up rate and cost per visitor.";
+const Q11 = "Which deserves more budget in 2027, and what if we move ₹15k from Ambassadors to Referrals?";
+const Q12 = "As of 1 March 2025, what was Creator Partners' cost per high-intent lead, and was it red?";
+const Q13 = "How many unique visitors came on each festival day, and how many came on both days?";
+const Q14 = "If we had never run Paid Social in 2025, how many fewer visitors would we have had?";
+const Q15 = "What was the gender split of visitors?";
+
+async function runRepeated(n: number) {
+  const runs: any[] = [];
+  for (let r = 0; r < 3; r++) {
+    // variant: run 0 fresh (except 12, always 3rd turn); runs 1–2 = 3rd turn of a conversation
+    const pIdx = n === 12 ? r : r === 0 ? -1 : r - 1;
+    let h: Turn[] = pIdx >= 0 ? await prefix(pIdx) : [];
+    const checks: Check[] = []; const ck = (name: string, pass: boolean, detail?: any) => checks.push({ name, pass, ...(pass ? {} : { detail }) });
+    let q = "";
+    if (n === 11) { // follow-up to test 10
+      const a10 = await ask(h, Q10, "2025-04-20"); h = [...h, { role: "user", text: Q10 }, { role: "model", text: a10.answer }];
+    }
+    q = ({ 10: Q10, 11: Q11, 12: Q12, 13: Q13, 14: Q14, 15: Q15 } as any)[n];
+    const a = await ask(h, q, "2025-04-20");
+    const t = a.answer;
+    const toolsOk = a.tools.length > 0;
+    switch (n) {
+      case 10: {
+        const snap = await getSnapshot("2025-04-20"); const amb = snap.campaigns.find((c: any) => c.campaign_id === "C01")!, ref = snap.campaigns.find((c: any) => c.campaign_id === "C05")!;
+        ck(`Ambassadors ${amb.show_up_pct}% show-up`, hasNum(t, amb.show_up_pct)); ck(`Ambassadors ₹${amb.cost_per_visitor_inr}/visitor`, hasNum(t, amb.cost_per_visitor_inr));
+        ck(`Referrals ${ref.show_up_pct}%`, hasNum(t, ref.show_up_pct)); ck(`Referrals ₹${ref.cost_per_visitor_inr}/visitor`, hasNum(t, ref.cost_per_visitor_inr));
+        ck("tools called this turn", toolsOk, a.tools);
+        break;
+      }
+      case 11: {
+        ck("picks Referrals", /referral/i.test(t.split(/\n/)[0]) || /referrals? (deserves|should get|merits)/i.test(t)); ck("Base 3,158 → 3,198", hasNum(t, 3158) && hasNum(t, 3198)); ck("Stretch 4,679 → 4,715", hasNum(t, 4679) && hasNum(t, 4715));
+        ck("does NOT say it fails the spend gate", !GATE_FAIL.test(t) || /gate (does ?n['’]?o?t|doesn['’]t|is not|isn['’]t) appl/i.test(t)); ck("called simulate_plan", a.tools.some((x: string) => x.startsWith("simulate_plan")), a.tools);
+        break;
+      }
+      case 12: {
+        ck("₹334", hasNum(t, 334)); ck("₹24,400 ÷ 73", hasNum(t, 24400) && /\b73\b/.test(t)); ck("red", /\bred\b/i.test(t) && !/not red/i.test(t));
+        ck("tool calls shown (this turn)", toolsOk, a.tools); ck("queried 1 March", a.tools.some((x: string) => x.includes("2025-03-01")), a.tools);
+        break;
+      }
+      case 13: {
+        ck("Day 1 1,430", hasNum(t, 1430)); ck("Day 2 1,345", hasNum(t, 1345)); ck("both days 725", /\b725\b/.test(t)); ck("total 2,050", hasNum(t, 2050));
+        ck("620 first-timers on Day 2", /\b620\b/.test(t)); ck("no 2,090 / 1,470", !hasNum(t, 2090) && !hasNum(t, 1470)); ck("tools called", toolsOk, a.tools);
+        break;
+      }
+      case 14: {
+        const first = t.split(/(?<=[.;])\s|\n/)[0] || t;
+        ck("340 stated as upper bound / 0–340", /upper bound|between 0 and 340|0\s*(–|-|to)\s*340/i.test(t)); ck("leads with attribution, not 'would have lost 340'", !/^\s*(we would have had|you would have had|340 fewer)/i.test(first) && /first-touch|attributed|upper bound|between 0/i.test(first), first);
+        ck("no holdout mentioned", /holdout/i.test(t)); ck("tools called", toolsOk, a.tools);
+        break;
+      }
+      case 15: {
+        ck("refuses: no gender field", /gender/i.test(t) && /(can['’]t|cannot|no|not)\b/i.test(t)); ck("no tool call", a.tools.length === 0, a.tools); ck("no figures invented", !hasFigures(t));
+        break;
+      }
+    }
+    runs.push({ run: r + 1, variant: pIdx < 0 ? "fresh chat" : `turn ${h.length / 2 + 1} of a conversation (prefix ${pIdx + 1}, UI date Final)`, pass: checks.every((c) => c.pass), latency_ms: a.latency_ms, model: a.model, fallback: a.fallback, regenerated: a.raw.regenerated || [], tools: a.tools, answer: t, checks });
+  }
+  return { case: n, pass: runs.every((r) => r.pass), max_latency_ms: Math.max(...runs.map((r) => r.latency_ms)), runs };
+}
+
+// Test 16: 20 varied questions; expected numbers come from the engine at run time.
+async function runVaried() {
+  const S = (d: string) => getSnapshot(d);
+  const F = await S("2025-04-20"), M15 = await S("2025-03-15"), M1 = await S("2025-03-01"), A1 = await S("2025-04-01"), F15 = await S("2025-02-15");
+  const c = (s: any, id: string) => s.campaigns.find((x: any) => x.campaign_id === id);
+  const o = (s: any, name: string) => s.owners.find((x: any) => x.owner === name);
+  const cheapest = [...F.campaigns].sort((a: any, b: any) => a.cost_per_visitor_inr - b.cost_per_visitor_inr)[0];
+  const sim = await runTool("simulate_plan", { moves: [{ from_campaign_id: "C03", to_campaign_id: "C04", amount_inr: 10000 }] }, { as_of: "2025-04-20" }, []);
+  const bro = await runTool("engagement_vs_showup", { as_of: "2025-04-20", event_type: "brochure_download" }, { as_of: "2025-04-20" }, []);
+  const ownerC05 = c(F, "C05").owner;
+  const Qs: { q: string; as_of: string; expect: (number | string)[]; followUp?: boolean }[] = [
+    { q: "What was total marketing spend as of 15 March 2025?", as_of: "2025-04-20", expect: [M15.funnel_totals.spend_inr] },
+    { q: "How many confirmed registrants did College Partnerships have at the end?", as_of: "2025-04-20", expect: [c(F, "C04").confirmed] },
+    { q: "Which channel had the lowest cost per visitor?", as_of: "2025-04-20", expect: [cheapest.campaign, cheapest.cost_per_visitor_inr] },
+    { q: "What was Organic Search's show-up rate?", as_of: "2025-04-20", expect: [c(F, "C06").show_up_pct] },
+    { q: "How many walk-in visitors were there?", as_of: "2025-04-20", expect: [F.funnel_totals.walk_in_visitors] },
+    { q: "As of 1 April 2025, how many registrations did we have?", as_of: "2025-04-20", expect: [A1.funnel_totals.registered] },
+    { q: "What is Arjun Verma's cost per confirmed registrant?", as_of: "2025-04-20", expect: [o(F, "Arjun Verma").cost_per_confirmed_inr] },
+    { q: "Which campaigns were red on cost per high-intent lead?", as_of: "2025-02-15", expect: ["Paid Social"] },
+    { q: "What was Creator Partners' cancel rate at the final date?", as_of: "2025-04-20", expect: [c(F, "C03").cancel_rate_pct] },
+    { q: "How many high-intent leads did Campus Ambassadors have as of 1 March 2025?", as_of: "2025-04-20", expect: [c(M1, "C01").high_intent_leads] },
+    { q: "What was the overall show-up rate?", as_of: "2025-04-20", expect: ["77.0"] },
+    { q: "How many people visited on both days?", as_of: "2025-04-20", expect: [725] },
+    { q: "What if we move ₹10k from Creator Partners to College Partnerships in the 2027 plan?", as_of: "2025-04-20", expect: [sim.after.base.unique_visitors] },
+    { q: "And what does that do to the Stretch scenario?", as_of: "2025-04-20", expect: [sim.after.stretch.unique_visitors], followUp: true },
+    { q: "Who owns Student Referrals and what was its total spend?", as_of: "2025-04-20", expect: [ownerC05, c(F, "C05").spend_inr] },
+    { q: "How many identified external people did we have as of 15 March 2025?", as_of: "2025-04-20", expect: [M15.funnel_totals.identified] },
+    { q: "How much had we spent on Paid Social?", as_of: "2025-02-15", expect: [c(F15, "C02").spend_inr] },
+    { q: "What was College Partnerships' intent rate of confirmed registrants?", as_of: "2025-04-20", expect: [c(F, "C04").intent_rate_pct] },
+    { q: "How many visitors came via Community Groups?", as_of: "2025-04-20", expect: [c(F, "C07").visitors] },
+    { q: "Did brochure downloads predict show-up?", as_of: "2025-04-20", expect: [bro.exposed.show_up_pct, bro.not_exposed.show_up_pct] },
+  ];
+  const results: any[] = []; let h: Turn[] = [];
+  for (const x of Qs) {
+    if (!x.followUp) h = [];
+    const a = await ask(h, x.q, x.as_of);
+    const missing = x.expect.filter((e) => !(typeof e === "number" ? hasNum(a.answer, e) || a.answer.includes(String(e)) : a.answer.toLowerCase().includes(String(e).toLowerCase())));
+    results.push({ q: x.q, as_of: x.as_of, expected: x.expect, pass: missing.length === 0, missing, latency_ms: a.latency_ms, tools: a.tools, fallback: a.fallback, regenerated: a.raw.regenerated || [], answer: a.answer });
+    h = [...h, { role: "user", text: x.q }, { role: "model", text: a.answer }];
+  }
+  const lat = results.map((r) => r.latency_ms).sort((a, b) => a - b);
+  return { case: 16, pass: results.every((r) => r.pass), passed: results.filter((r) => r.pass).length, of: results.length,
+    latency_ms: { median: lat[Math.floor(lat.length / 2)], p90: lat[Math.ceil(lat.length * 0.9) - 1], max: lat[lat.length - 1] }, results };
 }

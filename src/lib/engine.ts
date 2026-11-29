@@ -191,6 +191,33 @@ export function snapshot(ix: Index, asOfDay: string) {
   };
 }
 
+// ---------- Attendance by festival day (external people, admitted + verified check-ins, IST days) ----------
+export function attendanceByDay(ix: Index, asOfDay: string) {
+  const asOf = endOfDay(asOfDay);
+  const byDay = new Map<string, Set<string>>(); const seen = new Set<string>(); const firstTime = new Map<string, number>();
+  for (const c of ix.verified) { // sorted by time
+    if (c.t > asOf) break;
+    const d = dayOf(c.t);
+    if (!byDay.has(d)) byDay.set(d, new Set());
+    byDay.get(d)!.add(c.person_id);
+    if (!seen.has(c.person_id)) { seen.add(c.person_id); firstTime.set(d, (firstTime.get(d) || 0) + 1); }
+  }
+  const days = [...byDay.keys()].sort();
+  const count = new Map<string, number>();
+  for (const s of byDay.values()) for (const p of s) count.set(p, (count.get(p) || 0) + 1);
+  const walkIn = (p: string) => !ix.regByPerson.has(p);
+  return {
+    as_of: asOfDay,
+    definition: "unique external people with ≥1 admitted + verified check-in on that IST calendar day",
+    days: days.map((d, i) => ({ day: d, label: `Day ${i + 1}`, unique_visitors: byDay.get(d)!.size, first_time_visitors: firstTime.get(d) || 0,
+      returning_from_earlier_day: byDay.get(d)!.size - (firstTime.get(d) || 0), walk_ins: [...byDay.get(d)!].filter(walkIn).length })),
+    visited_on_all_days: days.length > 1 ? [...count.values()].filter((n) => n === days.length).length : null,
+    visited_on_exactly_one_day: [...count.values()].filter((n) => n === 1).length,
+    total_unique_visitors: seen.size,
+    check: days.length ? `sum of day uniques (${days.map((d) => byDay.get(d)!.size).join(" + ")}) − visitors on both days = total unique` : "event has not started",
+  };
+}
+
 // ---------- Owner roll-up: same fields as a campaign, optionally excluding campaigns ----------
 type CampaignRow = SliceMetrics & { campaign_id: string; campaign_name: string; owner_id: string; owner_name: string; form_starters_matured?: number };
 const SUM_KEYS = ["spend", "impressions", "clicks", "landing_sessions", "anon_registration_starts", "identified", "high_intent_leads", "form_starters",

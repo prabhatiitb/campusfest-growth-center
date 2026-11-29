@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -28,9 +28,21 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   const ov = await runTool("get_overview", { as_of: "2025-04-20" }, ctx, drafts);
   ok("overview visitors 2050", ov.funnel.visitors === 2050);
   ok("overview show-up 77.0%", ov.rates.show_up_rate_pct === 77, ov.rates);
-  const sql = await runTool("run_readonly_sql", { sql: "SELECT campaign_id, count(DISTINCT person_id) AS n FROM v_verified_admissions GROUP BY 1 ORDER BY 1" }, ctx, drafts);
-  ok("readonly SQL works", sql.row_count >= 7, sql);
-  for (const bad of ["DELETE FROM tasks", "SELECT 1; DROP TABLE tasks", "SELECT * FROM checkins", "WITH x AS (SELECT 1) UPDATE tasks SET title='x'", "select pg_sleep(10)"]) {
+  const sql = await runTool("run_readonly_sql", { sql: "SELECT campaign_id, count(DISTINCT person_id) AS n FROM v_visits_external GROUP BY 1 ORDER BY 1" }, ctx, drafts);
+  ok("readonly SQL works on safe views", sql.row_count >= 7 && Array.isArray(sql.cross_check.mismatches), sql);
+  const days = await runTool("run_readonly_sql", { sql: "SELECT visit_day_ist, count(DISTINCT person_id) AS visitors_per_day FROM v_visits_external GROUP BY 1 ORDER BY 1" }, ctx, drafts);
+  ok("SQL per-day = engine (1,430 / 1,345), no false mismatch", days.rows[0].visitors_per_day === 1430 && days.rows[1].visitors_per_day === 1345 && days.cross_check.mismatches.length === 0, days);
+  const tot = await runTool("run_readonly_sql", { sql: "SELECT count(DISTINCT person_id) AS total_visitors FROM v_visits_external" }, ctx, drafts);
+  ok("SQL total = canonical 2,050", tot.rows[0].total_visitors === 2050 && tot.cross_check.mismatches.length === 0, tot);
+  const xc = await crossCheck({ row_count: 1, rows: [{ total_unique_visitors: 2090 }] }, "2025-04-20");
+  ok("cross-check flags 2,090 vs canonical 2,050", xc.cross_check.mismatches[0]?.canonical_value === 2050, xc.cross_check);
+  const att = await runTool("get_attendance", { as_of: "2025-04-20" }, ctx, drafts);
+  ok("attendance: 1,430 / 1,345 / both 725 / total 2,050 / 620 new on Day 2", att.days[0].unique_visitors === 1430 && att.days[1].unique_visitors === 1345 && att.visited_on_all_days === 725 && att.total_unique_visitors === 2050 && att.days[1].first_time_visitors === 620, att);
+  const g = await runTool("simulate_plan", { moves: [{ from_campaign_id: "C01", to_campaign_id: "C05", amount_inr: 15000 }] }, ctx, drafts);
+  ok("₹15k C01→C05: 3,158→3,198, 4,679→4,715, budget-neutral, gate n/a", g.after.base.unique_visitors === 3198 && g.after.stretch.unique_visitors === 4715 && g.budget_neutral && g.spend_gate.applies === false, g);
+  ok("hasFigures ignores years/ids, catches ₹/counts", !hasFigures("No gender field in the 2025 data (C02, Day 1, 1 March).") && hasFigures("₹23,000 ÷ 160 = ₹144") && hasFigures("340 visitors"));
+  ok("counterfactual detector", isCounterfactual("If we had never run Paid Social in 2025, how many fewer visitors would we have had?") && !isCounterfactual("Move ₹15k from Ambassadors to Referrals"));
+  for (const bad of ["DELETE FROM tasks", "SELECT 1; DROP TABLE tasks", "SELECT * FROM checkins", "SELECT * FROM v_checkins", "SELECT count(*) FROM people", "SELECT * FROM v_verified_admissions", "SELECT * FROM registration_status_as_of(now())", "SELECT * FROM pg_catalog.pg_tables", "WITH x AS (SELECT 1) UPDATE tasks SET title='x'", "select pg_sleep(10)"]) {
     let threw = false; try { await runTool("run_readonly_sql", { sql: bad }, ctx, drafts); } catch { threw = true; }
     ok(`blocked: ${bad}`, threw);
   }
@@ -69,7 +81,7 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   ok("falls back to next model on 503", fb.text === "fallback answer" && fb.model === "gemini-3.6-flash" && calls.filter((c) => c === "gemini-3.5-flash-lite").length === 2, { fb, calls });
   (globalThis as any).fetch = async () => ({ ok: false, status: 503, text: async () => "busy" });
   const allBusy = await chat([], "hello", { as_of: "2025-02-15", page: "Overview" });
-  ok("all models busy → deterministic figures, not a bare error", /didn't finish/.test(allBusy.text) && /Nisha Rao|confirmed/.test(allBusy.text) && (allBusy as any).fallback === true, allBusy.text);
+  ok("all models busy → deterministic figures, not a bare error", /couldn't get a verified answer/.test(allBusy.text) && /Nisha Rao|confirmed/.test(allBusy.text) && (allBusy as any).fallback === true, allBusy.text);
   (globalThis as any).fetch = async () => ({ ok: false, status: 400, text: async () => '{"error":{"message":"API key not valid"}}' });
   let keyErr = ""; try { await chat([], "hello", { as_of: "2025-02-15", page: "Overview" }); } catch (e: any) { keyErr = e.message; }
   ok("bad key → clear error", /rejected the API key/.test(keyErr), keyErr);
@@ -98,8 +110,34 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   ok("past 80% of budget → forced answer (mode NONE)", late.text === "late answer from gathered data" && modes[1] === "NONE", { late: late.text, modes });
   (globalThis as any).fetch = async (_u: string, init: any) => { await new Promise((r, j) => { const t = setTimeout(r, 5000); init.signal?.addEventListener("abort", () => { clearTimeout(t); const e: any = new Error("aborted"); e.name = "AbortError"; j(e); }); }); return { ok: true, json: async () => ({}) }; };
   const hung = await chat([], "Which owner has the highest cost per confirmed?", { as_of: "2025-04-20", page: "Overview" });
-  ok("model hangs → deterministic figures within budget", /didn't finish/.test(hung.text) && /Nisha Rao: ₹75,000 spend, 475 confirmed \(₹158\/confirmed\)/.test(hung.text) && (hung as any).ms < 10000, hung.text);
+  ok("model hangs → deterministic figures within budget", /couldn't get a verified answer/.test(hung.text) && /Nisha Rao: ₹75,000 spend, 475 confirmed \(₹158\/confirmed\)/.test(hung.text) && (hung as any).ms < 10000, hung.text);
   delete process.env.COPILOT_BUDGET_MS;
+  // ---- A: figures without a tool call → discarded, regenerated with mode ANY ----
+  const modesA: string[] = [];
+  (globalThis as any).fetch = async (_u: string, init: any) => { const b = JSON.parse(init.body); modesA.push(b.toolConfig.functionCallingConfig.mode);
+    const n = modesA.length;
+    const parts = n === 1 ? [{ text: "Creator Partners: ₹23,000 ÷ 160 = ₹144, not red (source: get_snapshot)" }]
+      : n === 2 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-03-01" } } }]
+      : [{ text: "Creator Partners: ₹24,400 ÷ 73 = ₹334 per high-intent lead — red (n = 73 ≥ 50). (source: get_snapshot, as of 2025-03-01)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const ra: any = await chat([{ role: "user", text: "hi" }, { role: "model", text: "hello" }], "As of 1 March 2025, what was Creator Partners' cost per high-intent lead, and was it red?", { as_of: "2025-04-20", page: "Overview" });
+  ok("A: ungrounded figures discarded; regenerated with mode ANY; tool called", /₹334/.test(ra.text) && modesA[1] === "ANY" && ra.trace.length === 1 && ra.regenerated.length > 0, { t: ra.text, modesA });
+  // ---- A: regeneration also ungrounded → deterministic figures ----
+  (globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "It was ₹144." }] } }] }) });
+  const rb: any = await chat([], "What was Creator Partners' cost per lead?", { as_of: "2025-04-20", page: "Overview" });
+  ok("A: double failure → deterministic fallback", rb.fallback === true && /couldn't get a verified answer/.test(rb.text), rb.text);
+  // ---- E: counterfactual stated as fact → regenerate → deterministic template ----
+  let ke = 0;
+  (globalThis as any).fetch = async () => { ke++; const parts = ke % 2 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20" } } }] : [{ text: "We would have had 340 fewer visitors. (source: get_snapshot)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const re: any = await chat([], "If we had never run Paid Social in 2025, how many fewer visitors would we have had?", { as_of: "2025-04-20", page: "Overview" });
+  ok("E: counterfactual → upper bound 0–340 template", /Paid Social has 340 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 340/.test(re.text) && /geo holdout/.test(re.text), re.text);
+  // ---- F: gate applied to a budget-neutral move → corrected ----
+  let kf = 0;
+  (globalThis as any).fetch = async () => { kf++; const parts = kf % 2 === 1 ? [{ functionCall: { name: "simulate_plan", args: { moves: [{ from_campaign_id: "C01", to_campaign_id: "C05", amount_inr: 15000 }] } } }] : [{ text: "Base 3,158 → 3,198. Marginal cost ₹375 per extra visitor exceeds the ₹150 spend gate. (source: simulate_plan)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const rf: any = await chat([], "Move ₹15k from Ambassadors to Referrals", { as_of: "2025-04-20", page: "Overview" });
+  ok("F: budget-neutral → gate doesn't apply, net visitors reported", /doesn't apply/.test(rf.text) && /3,158 → 3,198/.test(rf.text) && !/exceeds/.test(rf.text), rf.text);
   let n400 = 0; (globalThis as any).fetch = async (_u: string, init: any) => { const b = JSON.parse(init.body);
     if (b.generationConfig?.thinkingConfig) { n400++; return { ok: false, status: 400, text: async () => '{"error":{"message":"thinking_level is not supported"}}' }; }
     return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts: [{ text: "ok without thinking" }] } }] }) }; };
