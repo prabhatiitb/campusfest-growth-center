@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn, loadOwnership, ownershipErrors } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -138,6 +138,22 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
   const r3: any = await chat([], "What is Nisha's cost per confirmed if we exclude Creator Partners?", { as_of: "2025-04-20", page: "Overview" });
   ok("computed ₹209 detected, regenerated, then stripped; ₹39 difference kept", /₹86/.test(r3.text) && !/209/.test(r3.text) && /₹39 cheaper/.test(r3.text) && r3.regenerated.some((x: string) => /unsupported_figure/.test(x)), r3.text);
   ok("rupeesIn expands k/L", rupeesIn("move ₹15k and ₹3.0L and ₹2,74,000").join() === "15000,300000,274000");
+  // ---- owner ↔ campaign pairings ----
+  const own = await loadOwnership();
+  const oe = (t: string) => ownershipErrors(t, own);
+  ok("ownership: false negation caught", oe("Arjun Verma's cost per visitor is ₹274. Organic Search is not part of Arjun's portfolio.").length === 1);
+  ok("ownership: wrong positive claim caught", oe("Nisha Rao owns Paid Social.").length === 1 && oe("Arjun Verma (Paid Social, Creator Partners): ₹1,07,000").length === 1);
+  ok("ownership: correct statements pass", oe("Excluding Organic Search (owned by Arjun Verma), his cost per visitor is ₹274 (₹93,000 ÷ 340).").length === 0
+    && oe("Arjun Verma (Paid Social, Organic Search): ₹1,07,000 ÷ 805 = ₹133.").length === 0 && oe("Nisha Rao: ₹75,000 ÷ 475 = ₹158; Arjun Verma ₹133.").length === 0);
+  const snapEx = await runTool("get_snapshot", { as_of: "2025-04-20", exclude_campaign_ids: ["C06"] }, { as_of: "2025-04-20" }, []);
+  const arj = snapEx.owners.find((o: any) => o.owner === "Arjun Verma");
+  ok("snapshot owner rows list campaigns_owned and what was excluded", arj.campaigns_owned.join() === "Paid Social (C02),Organic Search (C06)" && arj.excluded_from_these_figures[0] === "Organic Search (C06)" && arj.cost_per_visitor_inr === 274, arj);
+  let k4 = 0;
+  (globalThis as any).fetch = async () => { k4++; const parts = k4 % 2 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20", exclude_campaign_ids: ["C06"] } } }]
+    : [{ text: "Arjun Verma: ₹93,000 ÷ 340 = ₹274 per visitor.\n- Organic Search is not part of Arjun's portfolio. (source: get_snapshot)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const r4: any = await chat([], "What is Arjun Verma's cost per visitor if we exclude Organic Search?", { as_of: "2025-04-20", page: "Overview" });
+  ok("ownership error regenerated, then that sentence removed; ₹274 kept", /₹274/.test(r4.text) && !/not part of/.test(r4.text) && r4.regenerated.some((x: string) => /owner_pairing/.test(x)), r4.text);
   // ---- bug 2: attendance segments and partition cross-check ----
   const at2 = await runTool("get_attendance", { as_of: "2025-04-20" }, { as_of: "2025-04-20" }, []);
   const sg = at2.visitor_segments;

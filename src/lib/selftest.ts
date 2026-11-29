@@ -1,7 +1,7 @@
 // Acceptance tests that run on the deployed server against the live database and the real Gemini API.
 // GET /api/selftest?case=1..9  → JSON with the question(s), answer, latency, tools used and pass/fail checks.
 // Case 8 edits one Paid Social marketing row (+₹10,000) and restores it exactly; case 9 deletes its test task unless keep=1.
-import { chat, getSnapshot, runTool, hasFigures } from "./copilot";
+import { chat, getSnapshot, runTool, hasFigures, loadOwnership, ownershipErrors } from "./copilot";
 import * as svc from "./service";
 import { q, write, resetData } from "./db";
 
@@ -25,6 +25,17 @@ const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 export async function runCase(n: number, opts: { keep?: boolean; part?: number; runs?: number } = {}) {
   if (n === 0) return pingModels();
   if ((n >= 10 && n <= 15) || n === 17 || n === 18) return runRepeated(n, opts.runs);
+  if (n === 19) { // owner–campaign pairing (29 Nov review), one run
+    const a = await ask([], "What is Arjun Verma's cost per visitor if we exclude Organic Search?", "2025-04-20");
+    const own = await loadOwnership(); const errs = ownershipErrors(a.answer, own);
+    const checks = [
+      { name: "₹274", pass: /₹\s?274\b/.test(a.answer) }, { name: "₹93,000 ÷ 340", pass: /93,000/.test(a.answer) && /\b340\b/.test(a.answer) },
+      { name: "no false owner–campaign statement", pass: errs.length === 0, ...(errs.length ? { detail: errs } : {}) },
+      { name: "does not say Organic Search isn't Arjun's", pass: !/not (part of|one of|in) (arjun|his)/i.test(a.answer) },
+      { name: "tools called", pass: a.tools.length > 0 }, { name: "not a fallback", pass: !a.fallback },
+    ];
+    return { case: 19, pass: checks.every((c) => c.pass), latency_ms: a.latency_ms, model: a.model, regenerated: a.raw.regenerated || [], stripped: a.raw.stripped || null, tools: a.tools, attempts: a.attempts, answer: a.answer, checks };
+  }
   if (n === 99) { // same action as the "Restore original 2025 data" button (POST /api/reset {scope:"data"})
     await resetData("data"); const m = await svc.meta(); const f = (await getSnapshot("2025-04-20")).funnel_totals;
     return { case: 99, restored: true, meta: m, visitors: f.visitors, spend_inr: f.spend_inr, pass: m.audit_since_reset === 0 && m.edited_rows === 0 && f.visitors === 2050 && f.spend_inr === 274000 };

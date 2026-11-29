@@ -111,7 +111,7 @@ TOOLS: get_snapshot answers most questions in one call (campaign and owner table
 Definitions (applied in tools): duplicates removed by stable IDs; external people only; visitor = ≥1 admitted + verified check-in; walk-ins = visitors with no registration; show-up = confirmed registrants who visited ÷ confirmed; status = latest version on/before the date; high-intent lead = identified person who downloaded the brochure or asked a question, credited to their first campaign. Before 12 Apr 2025 show-up and ₹/visitor do not exist yet — say so and use intent rate / projection.
 Campaigns: C01 Campus Ambassadors, C02 Paid Social, C03 Creator Partners, C04 College Partnerships, C05 Student Referrals, C06 Organic Search, C07 Community Groups. 2027 plan: ₹3L marketing reallocated (Base) + ₹1L sponsor and ₹25k B4/B5 ops (Stretch); bets B1–B5; spend gate ≤₹150 per extra visitor; stop line >₹200 per high-intent lead.
 
-ANSWER FORMAT: first line = the direct answer with the arithmetic (e.g. "Nisha Rao: ₹75,000 ÷ 475 confirmed = ₹158"). Then ≤4 short bullets of supporting numbers, ending with "(source: <tool>, as of <date>)". Whole rupees with Indian grouping (₹1,07,000); rates to 1 decimal (77.0%). Under ~120 words. Label interpretation as such. Flag samples under 50. A value past a threshold but listed in too_few_to_call is NOT red: say "too few leads to call (n = …)". For an action request, call draft_task and tell the user to press Confirm — never say a task was created. Plain text, no tables.`;
+ANSWER FORMAT: first line = the direct answer with the arithmetic (e.g. "Nisha Rao: ₹75,000 ÷ 475 confirmed = ₹158"). Then ≤4 short bullets of supporting numbers, ending with "(source: <tool>, as of <date>)". Whole rupees with Indian grouping (₹1,07,000); rates to 1 decimal (77.0%). Under ~120 words. Label interpretation as such. Owner ↔ campaign facts come only from campaigns_owned in get_snapshot; with exclude_campaign_ids, say the campaign was excluded — never that the owner doesn't own it. Flag samples under 50. A value past a threshold but listed in too_few_to_call is NOT red: say "too few leads to call (n = …)". For an action request, call draft_task and tell the user to press Confirm — never say a task was created. Plain text, no tables.`;
 }
 
 // ---------------- Tool output shaping: whole ₹, rates as % with 1 decimal ----------------
@@ -178,7 +178,14 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
       projected_visitors_on_event_day: post ? null : proj.projected_visitors,
     },
     campaigns: snap.campaigns.filter((c) => !ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, channel: c.channel, owner: c.owner_name, ...metricRow(c), ...(post ? visitorEngagement(ctxIx, snap.as_of, c.campaign_id) : {}) })),
-    owners: owners.map((o: any) => ({ owner: o.owner_name, campaigns: o.campaigns, ...metricRow(o) })),
+    owners: owners.map((o: any) => {
+      const owned = snap.campaigns.filter((c) => c.owner_id === o.owner_id);
+      const excludedHere = owned.filter((c) => ex.includes(c.campaign_id));
+      return { owner: o.owner_name,
+        campaigns_owned: owned.map((c) => `${c.campaign_name} (${c.campaign_id})`),
+        ...(ex.length ? { campaigns_in_these_figures: o.campaigns, excluded_from_these_figures: excludedHere.map((c) => `${c.campaign_name} (${c.campaign_id})`) } : {}),
+        ...metricRow(o) };
+    }),
     excluded_campaign_ids: ex,
     attendance_by_day: post ? (({ days, visited_on_all_days, total_unique_visitors }) => ({ days: days.map((d: any) => ({ day: d.day, label: d.label, unique_visitors: d.unique_visitors, first_time_visitors: d.first_time_visitors })), visited_on_both_days: visited_on_all_days, total_unique_visitors }))(attendanceByDay((await svc.context(asOfIn)).ix, snap.as_of)) : null,
     signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })),
@@ -406,7 +413,43 @@ const COUNTERFACTUAL_NOTE = "\n\nSERVER NOTE: this is a COUNTERFACTUAL question,
 
 /** Every number written in the text, with thousands separators (Indian or Western) removed. */
 export const numbersIn = (t: string) => new Set([...t.matchAll(/\d[\d,]*(?:\.\d+)?/g)].map((m) => Number(m[0].replace(/,/g, ""))).filter((n) => !Number.isNaN(n)));
-type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch" | "unsupported_figure"; detail: string; values?: number[] };
+type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch" | "unsupported_figure" | "owner_pairing"; detail: string; values?: number[]; sentences?: string[] };
+
+// ---- owner ↔ campaign pairings stated in an answer must match the data ----
+export type Ownership = { owners: { name: string; first: string; campaigns: { id: string; name: string; aliases: string[] }[] }[]; campaigns: { id: string; name: string; aliases: string[] }[] };
+const ALIAS: Record<string, string[]> = { C01: ["ambassador"], C02: ["paid social"], C03: ["creator"], C04: ["college partnership", "partnerships"], C05: ["referral"], C06: ["organic"], C07: ["community"] };
+export async function loadOwnership(): Promise<Ownership> {
+  const camps = (await svc.listCampaigns()) as any[];
+  const campaigns = camps.map((c) => ({ id: c.campaign_id, name: c.campaign_name, owner: c.owner_name, aliases: [c.campaign_name.toLowerCase(), c.campaign_id.toLowerCase(), ...(ALIAS[c.campaign_id] || [])] }));
+  const names = [...new Set(campaigns.map((c) => c.owner))];
+  return { campaigns, owners: names.map((n) => ({ name: n, first: n.split(" ")[0], campaigns: campaigns.filter((c) => c.owner === n) })) };
+}
+const sentencesOf = (t: string) => t.split("\n").flatMap((l) => l.split(/(?<=[.;!?])\s+/)).map((x) => x.trim()).filter(Boolean);
+/** Sentences that pair an owner with a campaign wrongly ("X owns Y" when they don't, or "Y is not part of X's portfolio" when it is). */
+export function ownershipErrors(text: string, own: Ownership) {
+  const bad: string[] = [];
+  const mentions = (seg: string, c: { aliases: string[] }) => c.aliases.some((a) => new RegExp(`\\b${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(seg));
+  for (const sen of sentencesOf(text)) {
+    const owners = own.owners.filter((o) => new RegExp(`\\b(${o.name}|${o.first})\\b`, "i").test(sen));
+    if (!owners.length) continue;
+    const camps = own.campaigns.filter((c) => mentions(sen, c));
+    if (!camps.length) continue;
+    const negative = /\b(not|n['’]t|no longer|isn['’]t|aren['’]t|doesn['’]t|never|outside)\b[^.]{0,60}\b(part of|own|owned|manag|portfolio|responsib|run|his|her|their)|\b(not|isn['’]t)\s+(one of\s+)?(his|her|their|arjun|nisha|meera|dev)/i.test(sen);
+    const claim = /\b(own|owns|owned|manag|portfolio|responsib|runs|run by|led by|under)\b/i.test(sen);
+    for (const o of owners) {
+      for (const c of camps) {
+        const truly = o.campaigns.some((x) => x.id === c.id);
+        // with several owners named in one sentence, only judge explicit negations, and positive claims of a single-owner sentence
+        if (negative && truly && owners.length === 1) bad.push(sen);
+        else if (!negative && claim && !truly && owners.length === 1 && own.campaigns.filter((x) => mentions(sen, x)).every((x) => !o.campaigns.some((y) => y.id === x.id))) bad.push(sen);
+      }
+      // "Nisha Rao (Creator Partners, Community Groups)" — every campaign inside the owner's parenthesis must be theirs
+      const par = sen.match(new RegExp(`\\b(?:${o.name}|${o.first})\\s*\\(([^)]*)\\)`, "i"));
+      if (par) for (const c of own.campaigns) if (mentions(par[1], c) && !o.campaigns.some((x) => x.id === c.id)) bad.push(sen);
+    }
+  }
+  return [...new Set(bad)];
+}
 
 // ₹ amounts written in text, with k / L / lakh / cr suffixes expanded ("₹15k" → 15000, "₹3.0L" → 300000).
 export function rupeesIn(t: string) {
@@ -439,8 +482,9 @@ function unsupportedRupees(text: string, nums: Set<number>) {
   const derived = (v: number) => supported.some((a) => supported.some((b) => Math.abs(Math.abs(a - b) - v) <= 1 || Math.abs(a + b - v) <= 1));
   return all.filter((v) => !near(v) && !derived(v));
 }
-function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[]): Problem[] {
+function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[], own?: Ownership): Problem[] {
   const out: Problem[] = [];
+  if (own) { const ob = ownershipErrors(text, own); if (ob.length) out.push({ kind: "owner_pairing", detail: `owner–campaign pairing contradicts the data: ${ob.map((x) => `"${x.slice(0, 90)}"`).join("; ")}`, sentences: ob }); }
   if (hasFigures(text) && called.size === 0) out.push({ kind: "no_tools", detail: "figures stated without any tool call in this turn" });
   for (const m of text.matchAll(/sources?\s*:\s*([^)\n]*)/gi)) {
     const named = TOOL_NAMES.filter((n) => new RegExp(`\\b${n}\\b`).test(m[1]));
@@ -474,6 +518,7 @@ const CORRECTION: Record<Problem["kind"], string> = {
   counterfactual: "Your previous draft stated a counterfactual as fact. Follow the counterfactual policy exactly: N first-touch-attributed visitors is an UPPER BOUND; the true loss is between 0 and N; no holdout in 2025; suggest a 2027 geo holdout.",
   gate: "Your previous draft applied the ₹150 gate to a budget-neutral move. Incremental spend is ₹0, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply.",
   total_mismatch: "Your previous draft presented a SQL total that contradicts the engine's canonical figure. Report the canonical figure and flag the discrepancy.",
+  owner_pairing: "Your previous draft paired an owner with a campaign incorrectly. Owner ↔ campaign facts come only from campaigns_owned in get_snapshot's owner rows. When a campaign is excluded, say it was excluded from the figure, not that the owner doesn't own it.",
   unsupported_figure: "Your previous draft stated a ₹ figure that is not in the tool results (you computed it yourself). Quote only figures that the tools returned; if a figure you want isn't there, say so or call a tool that returns it.",
 };
 // last resort for a stray computed figure: drop the sentences/bullets that contain it, keep the rest of a grounded answer
@@ -604,20 +649,26 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   const regenerated: string[] = [];
   let out = await runModels(false, baseExtra);
   let problems: Problem[] = [];
+  const own = await loadOwnership().catch(() => undefined);
   for (let pass = 0; out; pass++) {
     const called = new Set(trace.filter((t) => t.ok).map((t) => t.name));
-    problems = validate(out.text, message, called, gathered);
+    problems = validate(out.text, message, called, gathered, own);
     if (!problems.length) return { text: out.text, drafts: dedupe(drafts), trace, model: out.model, ms: elapsed(), rounds: out.rounds, attempts, regenerated };
     if (pass >= 1) break; // regeneration also failed → deterministic fallback
     regenerated.push(...problems.map((p) => `${p.kind}: ${p.detail}`));
     emit({ type: "status", text: "Re-checking the answer against live data…" });
     const force = problems.some((p) => p.kind === "no_tools" || p.kind === "bad_source");
-    out = await runModels(force, baseExtra + "\n\nCORRECTION: " + [...new Set(problems.map((p) => CORRECTION[p.kind]))].join(" "));
+    const ownLine = own && problems.some((p) => p.kind === "owner_pairing") ? " Ownership in the data: " + own.owners.map((o) => `${o.name} owns ${o.campaigns.map((c) => c.name).join(" and ")}`).join("; ") + "." : "";
+    out = await runModels(force, baseExtra + "\n\nCORRECTION: " + [...new Set(problems.map((p) => CORRECTION[p.kind]))].join(" ") + ownLine);
   }
   // a grounded answer whose only fault is a self-computed ₹ figure: remove that figure rather than discard the answer
-  if (out && problems.length && problems.every((p) => p.kind === "unsupported_figure")) {
+  if (out && problems.length && problems.every((p) => p.kind === "unsupported_figure" || p.kind === "owner_pairing")) {
     const vals = problems.flatMap((p) => p.values || []);
-    return { text: stripUnsupported(out.text, vals), drafts: dedupe(drafts), trace, model: out.model, ms: elapsed(), rounds: out.rounds, attempts, regenerated, stripped: vals };
+    const badS = new Set(problems.flatMap((p) => p.sentences || []));
+    let t = out.text;
+    if (badS.size) { t = t.split("\n").map((line) => line.split(/(?<=[.;!?])\s+/).filter((x) => !badS.has(x.trim())).join(" ")).filter((l) => l.trim() && !/^[-*•]\s*$/.test(l.trim())).join("\n") + "\n(A statement about campaign ownership that didn't match the data was removed.)"; }
+    if (vals.length) t = stripUnsupported(t, vals);
+    return { text: t, drafts: dedupe(drafts), trace, model: out.model, ms: elapsed(), rounds: out.rounds, attempts, regenerated, stripped: { values: vals, sentences: [...badS] } };
   }
   // deterministic fallback: never return an ungrounded or policy-breaking answer
   let text: string;
