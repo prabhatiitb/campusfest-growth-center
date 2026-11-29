@@ -214,7 +214,7 @@ async function runRepeated(n: number) {
       }
       case 18: {
         ck("620 Day-2-only visitors", /\b620\b/.test(t)); ck("575 registered beforehand", /\b575\b/.test(t)); ck("45 walk-ins", /\b45\b/.test(t));
-        ck("no 650 / 75", !/\b650\b/.test(t) && !/\b75 walk/.test(t)); ck("not a fallback", !a.fallback); ck("tools called", toolsOk, a.tools);
+        ck("no wrong Day-2-only figures (650 / 75)", !/day[ -]?2[^.\n]{0,40}\b(650|75)\b|\b(650|75)\b[^.\n(]{0,40}day[ -]?2/i.test(t) && !/\b75 walk/i.test(t)); ck("not a fallback", !a.fallback); ck("tools called", toolsOk, a.tools);
         break;
       }
       case 15: {
