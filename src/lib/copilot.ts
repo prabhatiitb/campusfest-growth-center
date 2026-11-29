@@ -190,6 +190,12 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
         ...metricRow(o) };
     }),
     excluded_campaign_ids: ex,
+    ...(ex.length ? { totals_without_excluded: (() => {
+      const xs = snap.campaigns.filter((c) => ex.includes(c.campaign_id));
+      const sumK = (k: string) => xs.reduce((a, c: any) => a + (k === "confirmed" ? c.status.confirmed : c[k] || 0), 0);
+      return { note: "funnel_totals INCLUDE every campaign. These are the totals with the excluded campaigns' attributed people removed (walk-ins kept). For a counterfactual this is a lower bound on visitors, not a forecast.",
+        visitors: t.visitors - sumK("visitors"), registered: t.registrations - sumK("registrations"), confirmed: t.status.confirmed - sumK("confirmed"), spend_inr: r0(t.spend - sumK("spend")) };
+    })() } : {}),
     attendance_by_day: post ? (({ days, visited_on_all_days, total_unique_visitors }) => ({ days: days.map((d: any) => ({ day: d.day, label: d.label, unique_visitors: d.unique_visitors, first_time_visitors: d.first_time_visitors })), visited_on_both_days: visited_on_all_days, total_unique_visitors }))(attendanceByDay((await svc.context(asOfIn)).ix, snap.as_of)) : null,
     signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })),
       too_few_to_call: signals.filter((s) => s.status === "insufficient_data" && s.value !== null).map((s) => ({ rule: s.label, scope: s.scope_name, value: s.unit === "ratio" ? `${r1(s.value! * 100)}%` : s.unit === "INR" ? `₹${r0(s.value!)}` : r1(s.value!), sample: s.sample, note: "below the minimum sample, so no red/amber call yet" })) },
@@ -498,7 +504,7 @@ function unsupportedCounts(text: string, nums: Set<number>) {
   const near = (v: number) => nums.has(v);
   const all = [...new Set(countsIn(text))];
   const supported = [...new Set([...all.filter(near), ...numbersIn(text)].filter(near))];
-  const derived = (v: number) => supported.some((a) => supported.some((b) => Math.abs(a - b) === v || a + b === v));
+  const derived = (v: number) => supported.some((a) => supported.some((b) => a - b === v)); // differences only: "2,050 − 165"
   return all.filter((v) => !near(v) && !derived(v));
 }
 /** ₹ figures in the answer that are neither in this turn's tool results nor a sum/difference of two of them (±1 for rounding). */
