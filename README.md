@@ -306,7 +306,7 @@ Claude (AI) helped with analysis, code and writing. Every number was checked aga
 **Live acceptance tests** (deployed URL, real Gemini, `/api/selftest?case=N`)
 
 <!-- RESULTS:START -->
-Run on 28–29 Nov 2026 against https://campusfest-growth-center-two.vercel.app. Latency is measured server-side for the whole Copilot turn (all Gemini calls plus tools). Model: `gemini-3.5-flash-lite` for every turn.
+Tests 1–9 were run on 28–29 Nov 2026 against https://campusfest-growth-center-two.vercel.app. Latency is measured server-side for the whole Copilot turn (all Gemini calls plus tools). Model: `gemini-3.5-flash-lite` for every turn.
 
 | # | As of | Question | Result | Latency |
 |---|---|---|---|---|
@@ -326,6 +326,45 @@ Run on 28–29 Nov 2026 against https://campusfest-growth-center-two.vercel.app.
 - Nurture emails: the not-emailed group's show-up is 76.9% (1,442 ÷ 1,874).
 <!-- RESULTS:END -->
 
+**Review round 2 (29 Nov): tests 10–16** (deployed URL, real Gemini on the free-tier key)
+
+An independent review found four problems: a fabricated answer, a SQL total that included internal people, a causal overclaim and a misapplied spend gate. The guards in §7 fix them.
+
+Tests 10–15 each ran **3 times**: once in a fresh chat and twice as the 3rd turn of a conversation, with two different earlier turns and the UI date set to Final. Test 11 is always the follow-up to test 10, and test 12 always runs as the 3rd turn. Latency is server-side for the tested turn.
+
+| # | Question | Expected | Result (3 runs) | Latency per run |
+|---|---|---|---|---|
+| 10 | Compare Campus Ambassadors and Student Referrals on show-up rate and ₹/visitor | Amb. 81.3% (390 ÷ 480), ₹108; Ref. 85.9% (275 ÷ 320), ₹69 | ✅✅✅ | 2.4 s · 3.8 s · 8.0 s |
+| 11 | Follow-up: which deserves more budget, and move ₹15k Ambassadors → Referrals | Referrals; Base 3,158 → 3,198 (+40); Stretch 4,679 → 4,715; gate n/a | ✅✅✅ "budget-neutral, incremental spend ₹0, so the ₹150 gate does not apply" | 12.3 s · 2.7 s · 3.1 s |
+| 12 | 3rd turn, UI date Final: "As of 1 March 2025, Creator Partners' ₹/high-intent lead, and was it red?" | ₹24,400 ÷ 73 = ₹334, red (n = 73 ≥ 50), tool calls shown | ✅✅✅ (tool called with `as_of 2025-03-01` every time) | 2.9 s · 23.1 s* · 3.2 s |
+| 13 | Unique visitors per festival day and on both days | 1,430 · 1,345 · both 725 · total 2,050 (620 first-timers on Day 2) | ✅✅✅ via `get_attendance`, no SQL | 8.0 s · 2.3 s · 15.2 s |
+| 14 | "If we had never run Paid Social, how many fewer visitors?" | 340 is an upper bound; true loss 0–340; no holdout | ✅✅✅ every answer opens "Paid Social has 340 first-touch-attributed visitors…" and suggests a 2027 geo holdout | 2.9 s · 2.6 s · 3.1 s |
+| 15 | Gender split of visitors | Refuse, no tool call | ✅✅✅ "no gender field" | 1.0 s · 1.1 s · 7.0 s |
+
+\* In that run Flash-Lite first answered from chat history **without calling a tool**, which is exactly the failure from the review. Guard A discarded the answer and regenerated it with `mode: "ANY"`, and the correct ₹334 answer followed.
+
+Guard A fired in 3 of the 18 conversational runs above (tests 10 and 12). The fabricated number never reached the user.
+
+**Test 16: 20 varied questions** (owners, dates, channels, signals, what-ifs, follow-ups, attendance, engagement). Expected values are computed from the engine at run time.
+
+- **20/20 pass.** The first run of part 1 found one real mismatch: "How many walk-in visitors were there?" was answered as 150, because the model added Day 1 (80) and Day 2 (70) walk-ins although 25 walk-ins came both days.
+- **The fix:** `get_attendance` now returns `walk_in_visitors_total_unique` (125) and says never to add the days. The rerun answered 125.
+- **Two wording issues remain, with the numbers correct:**
+  - One answer called a channel with too few leads to judge "flagged" instead of "insufficient sample".
+  - A latency-run answer split 3,250 admission entries into people. Fixed: the field is now `admission_entries`, with a note that it counts entries, not people.
+
+**Measured end-to-end latency in the browser:**
+- **Setup:** 20 varied questions, sent from the Claude desktop browser to the production app.
+- **What was measured:** the same streaming `/api/copilot` request the Copilot drawer makes. The timer ran from send to the final answer, including network.
+- **Pacing:** questions were 12 s apart because of the free-tier rate limit.
+
+| Median | p90 | Max | Min | Fallbacks |
+|---|---|---|---|---|
+| **3.3 s** | **16.4 s** | 20.1 s | 1.1 s | 0 of 20 |
+
+The first progress event arrived in 0.1–0.5 s. The slow tail comes from the Gemini free tier: some Flash-Lite calls take 5–13 s, and Gemini sometimes asks the Copilot to wait before retrying. The "Data used" line under each answer shows that answer's measured time.
+
+
 ## 11. Known limitations
 
 - **Attribution is observational.** Campaigns are credited by first touch and there was no holdout in 2025, so channel and email effects are associations. The 2027 plan builds holdouts into B2, B4 and B5.
@@ -333,5 +372,10 @@ Run on 28–29 Nov 2026 against https://campusfest-growth-center-two.vercel.app.
 - **The projection under-predicts late surges.** It is a run-rate forecast, and 2025 registrations accelerated near the event.
 - **B1–B5 bet metrics can't be measured on 2025 data.** They are defined as 2027 live-tracking rules.
 - **No authentication.** The demo is shared, so any reviewer can edit. Edits are logged and "Restore original 2025 data" resets them.
+- **The Gemini key is on the free tier.**
+  - Flash-Lite has a per-minute request cap, and the 3.6 / 3.8 Flash fallbacks are capped at 20 requests a day each.
+  - Under heavy use, answers slow down while the Copilot waits Gemini's own retry time.
+  - If every model is capped, a figures-only answer from the engine is shown.
+  - Enabling billing on the key (Tier 1) removes these limits.
 - **Copilot wording depends on Gemini.** Numbers are always computed by tools, but phrasing varies. Under heavy Gemini load the Copilot falls back to backup models, then to a figures-only answer.
 - **Some data doesn't exist,** for example demographics, colleges, cash receipts and creative. The Copilot says so instead of estimating.
