@@ -365,6 +365,68 @@ Guard A fired in 3 of the 18 conversational runs above (tests 10 and 12). The fa
 The first progress event arrived in 0.1–0.5 s. The slow tail comes from the Gemini free tier: some Flash-Lite calls take 5–13 s, and Gemini sometimes asks the Copilot to wait before retrying. The "Data used" line under each answer shows that answer's measured time.
 
 
+**Review round 3 (29 Nov): bugs 1–2, tests 17–18**
+
+**Bug 1: false verification failure.** A SQL count came back as the string `"310"`. The cross-check also treated a filtered one-row result (one campaign's visitors) as a portfolio total, so a correct answer was replaced by the figures-only fallback.
+
+How it was fixed:
+- **Numbers:** bigint counts are parsed as numbers in the Postgres driver, and numeric strings are converted in the SQL tool output.
+- **Separators:** the checker accepts numeric strings and both Indian and Western thousands separators.
+- **Cross-check:** it now flags only an unfiltered total that differs from the canonical one, or any subset larger than the total.
+- **Fallback:** it now states the tools' figures in plain sentences, with no raw JSON, and includes only figures related to the question.
+- **No SQL needed:** `get_snapshot` now returns, for each campaign, how many visitors downloaded the brochure or asked a question. College Partnerships: 385 visitors, 310 downloaded the brochure.
+
+**Bug 2: wrong Day-2-only count (650 / 575 / 75).**
+
+How it was fixed:
+- **`get_attendance` segments:** it now returns `visitor_segments`: Day-1-only, Day-2-only and both-days, each split into registered vs walk-in (walk-in = visitor with no registration).
+  - Day 1 only: 705 (650 registered, 55 walk-ins)
+  - Day 2 only: 620 (575 registered, 45 walk-ins)
+  - Both days: 725 (700 registered, 25 walk-ins)
+  - Total: 2,050 (1,925 registered, 125 walk-ins)
+  - A consistency block confirms the segments add to 2,050 and the walk-ins to 125.
+- **SQL view:** `v_visits_external` gained an `is_walk_in` column. The view already contains only admitted + verified check-ins of external people.
+- **Cross-check:** it now compares any attendance-subset column (only / both days / walk-ins / registered) with the canonical segment.
+- **Typo:** "walk-ians" doesn't appear in any prompt or template; it was model output. The prompt now says to write "walk-ins".
+
+**Found during the re-run, also fixed:**
+- **Self-computed figure.** In a test-2 run the model invented "Arjun ₹209" when Creator Partners was excluded; Arjun's figure doesn't change (₹133). The server now rejects any ₹ figure that is neither in this turn's tool results nor a sum or difference of two figures in the same answer. A rejected answer is regenerated; if the figure appears again, only that sentence is removed.
+- **Too few leads to call.** A value past a threshold whose sample is too small is now returned as `too_few_to_call`, and the answer says so instead of implying it is red.
+
+**What was actually run** (deployed URL, real Gemini, one test at a time)
+
+| Test | Build | Result |
+|---|---|---|
+| 17 | `b2aa2cb` (3 runs) | 1 of 3 |
+| 17 | `0f9c8ff` (3 runs) | 2 of 3 |
+| 17 | `395fa42` (3 runs) | **3 of 3** |
+| 17 | `a22600f`, final (1 run) | **pass**, 3.6 s |
+| 18 | `b2aa2cb` (3 runs) | 2 of 3 |
+| 18 | `973aec2` (3 runs) | **3 of 3** |
+| 18 | `a22600f`, final (1 run) | **pass**, 2.0 s |
+
+Why the earlier test-17 and test-18 runs failed:
+- **Test 17 on `b2aa2cb`:** one run fell back after free-tier Gemini timeouts. The fallback was now a readable "385 visitors; 310 brochure downloads". In another run the model reported a different population.
+- **Test 17 on `0f9c8ff`:** in a fresh chat the model used SQL plus `engagement_vs_showup`, and reported 335 brochure downloaders among confirmed registrants instead of 310 among visitors. The prompt now routes this question to the snapshot fields.
+- **Test 18 on `b2aa2cb`:** my check was too strict. It rejected a correct "Day 1 only … 650 registered" line, so I fixed the check.
+
+Final-build answers:
+- **Test 17:** "College Partnerships brought 385 verified visitors, 310 of whom downloaded the brochure", plus 420 confirmed, 91.7% show-up and ₹81/visitor. Tool: `get_snapshot`.
+- **Test 18:** "575 of the people who visited only on Day 2 had registered beforehand (out of 620 total Day-2-only visitors)", with 45 walk-ins. Tool: `get_attendance`.
+
+**Re-run of tests 1–16** on the builds in between (`395fa42` / `a2d789d`):
+
+| Tests | Result |
+|---|---|
+| 1–9, once each | all pass. Test 2 was re-run after the ₹-figure guard and passed. |
+| 10–15, 3 runs each | 18 of 18 pass |
+| 16 | 20 of 20 pass |
+
+**Skipped because of the free-tier rate limit:**
+- Tests 1–16 were not re-run on the final build `a22600f`. That build only adds `too_few_to_call` and a test-runner option.
+- Tests 17–18 ran once each on the final build, not 3 times.
+- The browser latency measurement (median 3.3 s, p90 16.4 s) is from round 2 and was not repeated.
+
 ## 11. Known limitations
 
 - **Attribution is observational.** Campaigns are credited by first touch and there was no holdout in 2025, so channel and email effects are associations. The 2027 plan builds holdouts into B2, B4 and B5.
