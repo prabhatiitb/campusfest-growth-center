@@ -147,8 +147,22 @@ const metricRow = (c: any) => ({
   cancel_rate_pct: c.cancel_rate === null ? null : r1(c.cancel_rate * 100),
 });
 
+// Among a campaign's visitors (registered, credited to the campaign, ≥1 verified admission): how many had each engagement by the date.
+function visitorEngagement(ix: any, asOfDay: string, campaignId: string) {
+  const asOf = new Date(`${asOfDay}T23:59:59.999+05:30`).getTime();
+  let b = 0, qn = 0, any = 0;
+  for (const r of ix.regs) {
+    if (r.campaign_id !== campaignId || ix.regByPerson.get(r.person_id) !== r) continue;
+    const v = ix.visitFirst.get(r.person_id); if (!v || v.t > asOf) continue;
+    const ev = (ix.eventsByPerson.get(r.person_id) || []).filter((i: any) => i.t <= asOf);
+    const hb = ev.some((i: any) => i.type === "brochure_download"), hq = ev.some((i: any) => i.type === "event_question_submitted");
+    if (hb) b++; if (hq) qn++; if (hb || hq) any++;
+  }
+  return { visitors_who_downloaded_brochure: b, visitors_who_asked_a_question: qn, visitors_with_brochure_or_question: any };
+}
+
 export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
-  const { snap, proj, signals } = await svc.context(asOfIn);
+  const { snap, proj, signals, ix: ctxIx } = await svc.context(asOfIn);
   const t = snap.totals, tg = snap.target, post = snap.phase !== "pre_event";
   const ex = exclude.map((x) => String(x).toUpperCase());
   const owners = ex.length ? aggregateOwners(snap.campaigns as any, post, ex) : snap.owners;
@@ -163,7 +177,7 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
       progress_vs_target_pct: tg && { identified: pctOf(t.identified, tg.identified_goal), registrations: pctOf(t.registrations, tg.registration_goal), visitors: pctOf(t.visitors, tg.visitors_goal), budget_used: pctOf(t.spend, tg.budget) },
       projected_visitors_on_event_day: post ? null : proj.projected_visitors,
     },
-    campaigns: snap.campaigns.filter((c) => !ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, channel: c.channel, owner: c.owner_name, ...metricRow(c) })),
+    campaigns: snap.campaigns.filter((c) => !ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, channel: c.channel, owner: c.owner_name, ...metricRow(c), ...(post ? visitorEngagement(ctxIx, snap.as_of, c.campaign_id) : {}) })),
     owners: owners.map((o: any) => ({ owner: o.owner_name, campaigns: o.campaigns, ...metricRow(o) })),
     excluded_campaign_ids: ex,
     attendance_by_day: post ? (({ days, visited_on_all_days, total_unique_visitors }) => ({ days: days.map((d: any) => ({ day: d.day, label: d.label, unique_visitors: d.unique_visitors, first_time_visitors: d.first_time_visitors })), visited_on_both_days: visited_on_all_days, total_unique_visitors }))(attendanceByDay((await svc.context(asOfIn)).ix, snap.as_of)) : null,
@@ -172,6 +186,7 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
       "funnel_totals cover all campaigns plus walk-ins; visitors include walk-ins; show_up_pct = confirmed_who_visited ÷ confirmed (walk-ins excluded).",
       "admission_entries = verified admitted check-in EVENTS (gate entries), not people: one person can enter several times. People = visitors (registered_visitors + walk_in_visitors). Never decompose admission_entries into people.",
       "campaign visitors = registered people credited to the campaign with a verified admission (any status); ₹/visitor = spend ÷ those visitors.",
+      "visitors_who_downloaded_brochure / visitors_who_asked_a_question / visitors_with_brochure_or_question = among that campaign's visitors, people with that interaction by the date (any campaign's page). Use these for 'how many of the visitors had …' questions — no SQL needed.",
       "intent_rate_pct = confirmed_with_intent ÷ confirmed (confirmed registrants who downloaded the brochure or asked a question); show_up_pct = confirmed_who_visited ÷ confirmed.",
       post ? "Event has happened: show-up and ₹/visitor are actuals." : "Before the event (12 Apr 2025): show-up and ₹/visitor are null; use intent_rate_pct and projected visitors.",
     ],
