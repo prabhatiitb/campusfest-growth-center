@@ -60,11 +60,11 @@ async function handle(req: NextRequest, { params }: Ctx) {
     }
     if (a === "selftest" && m === "GET") { // always 200 so the report is readable by plain HTTP clients
       if (sp.get("run")) return ok(await getRun(Number(sp.get("run"))));
-      const n = Number(sp.get("case")), keep = sp.get("keep") === "1";
-      if (sp.get("wait") === "1") { const t0 = Date.now(); try { return ok(await runCase(n, { keep })); } catch (e: any) { return ok({ case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }); } }
+      const n = Number(sp.get("case")), keep = sp.get("keep") === "1", part = sp.get("part") ? Number(sp.get("part")) : undefined;
+      if (sp.get("wait") === "1") { const t0 = Date.now(); try { return ok(await runCase(n, { keep, part })); } catch (e: any) { return ok({ case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }); } }
       // default: start in the background and return a run id; poll /api/selftest?run=<id>
       const id = await startRun(n);
-      after(async () => { const t0 = Date.now(); let r: any; try { r = await runCase(n, { keep }); } catch (e: any) { r = { case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }; } await finishRun(id, r); });
+      after(async () => { const t0 = Date.now(); let r: any; try { r = await runCase(n, { keep, part }); } catch (e: any) { r = { case: n, pass: false, error: e?.message || String(e), ms: Date.now() - t0 }; } await finishRun(id, r); });
       return ok({ run: id, case: n, status: "running", poll: `/api/selftest?run=${id}` });
     }
     if (a === "meta" && m === "GET") return ok(await svc.meta());

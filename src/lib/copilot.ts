@@ -14,6 +14,7 @@ const PER_CALL_MS = 12000;           // one slow model call must not eat the who
 export const MAX_TOOL_ROUNDS = 3;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Busy extends Error {}
+const exhausted = new Map<string, number>(); // model → time its daily quota is expected back (this instance)
 const API = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
 
 export type ChatTurn = { role: "user" | "model"; text: string };
@@ -128,7 +129,7 @@ export function forModel(v: any, key = "", parent = ""): any {
 
 const metricRow = (c: any) => ({
   spend_inr: r0(c.spend), identified: c.identified, high_intent_leads: c.high_intent_leads, registered: c.registrations, confirmed: c.status.confirmed,
-  cancelled: c.status.cancelled, visitors: c.visitors, confirmed_who_visited: c.confirmed_visited,
+  cancelled: c.status.cancelled, confirmed_with_intent: c.confirmed_with_intent, visitors: c.visitors, confirmed_who_visited: c.confirmed_visited,
   cost_per_high_intent_lead_inr: c.cost_per_high_intent_lead === null ? null : r0(c.cost_per_high_intent_lead),
   cost_per_registration_inr: c.cost_per_registration === null ? null : r0(c.cost_per_registration),
   cost_per_confirmed_inr: c.cost_per_confirmed === null ? null : r0(c.cost_per_confirmed),
@@ -161,7 +162,8 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
     signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })) },
     notes: [
       "funnel_totals cover all campaigns plus walk-ins; visitors include walk-ins; show_up_pct = confirmed_who_visited ÷ confirmed (walk-ins excluded).",
-      "campaign visitors = registered people credited to the campaign with a verified admission; ₹/visitor = spend ÷ those visitors.",
+      "campaign visitors = registered people credited to the campaign with a verified admission (any status); ₹/visitor = spend ÷ those visitors.",
+      "intent_rate_pct = confirmed_with_intent ÷ confirmed (confirmed registrants who downloaded the brochure or asked a question); show_up_pct = confirmed_who_visited ÷ confirmed.",
       post ? "Event has happened: show-up and ₹/visitor are actuals." : "Before the event (12 Apr 2025): show-up and ₹/visitor are null; use intent_rate_pct and projected visitors.",
     ],
   };
@@ -394,6 +396,15 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
       if (res.ok) { const j = await res.json(); note("200"); return j; }
       const t = await res.text(); note(`${res.status} ${t.slice(0, 80)}`);
       if (res.status === 400 && spec.thinking && /thinking/i.test(t)) { spec.thinking = spec.thinking === "minimal" ? "low" : null; attempt--; continue; } // level not supported → step up / drop
+      if (res.status === 429) {
+        // free-tier quotas: a daily cap means skip this model for a while; a per-minute cap means wait the server's retryDelay once
+        const perDay = /per ?day|PerDay|daily/i.test(t);
+        const delay = Number((t.match(/"retryDelay":\s*"(\d+(?:\.\d+)?)s"/) || [])[1] || 0) * 1000 || 2000;
+        if (perDay) { exhausted.set(spec.id, Date.now() + Math.min(delay || 3600e3, 3 * 3600e3)); throw new Busy(`${spec.id} daily quota`); }
+        const room = hardStop - elapsed() - 4000;
+        if (attempt === 0 && delay <= room) { emit({ type: "status", text: `Gemini rate limit — retrying in ${Math.ceil(delay / 1000)} s…` }); await sleep(delay + 200); continue; }
+        throw new Busy(`${spec.id} 429`);
+      }
       if (RETRYABLE.has(res.status)) { if (attempt === 0) { emit({ type: "status", text: `Gemini busy (${res.status}) — retrying…` }); await sleep(800); continue; } throw new Busy(`${spec.id} ${res.status}`); }
       if (res.status === 404) throw new Busy(`${spec.id} not available`);
       if (res.status === 400 && /API key/i.test(t)) throw new Error("Gemini rejected the API key — check GEMINI_API_KEY in the deployment settings.");
@@ -411,7 +422,7 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
   const busy: string[] = [];
   const runModels = async (forceTools: boolean, extra: string): Promise<{ text: string; model: string; rounds: number } | null> => {
     let rounds = 0;
-    for (const spec of MODELS()) {
+    for (const spec of MODELS().filter((m) => (exhausted.get(m.id) || 0) < Date.now())) {
       const contents = handoff();
       let firstRound = true;
       try {

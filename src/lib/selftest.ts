@@ -16,10 +16,10 @@ async function ask(history: { role: "user" | "model"; text: string }[], question
 }
 const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 
-export async function runCase(n: number, opts: { keep?: boolean } = {}) {
+export async function runCase(n: number, opts: { keep?: boolean; part?: number } = {}) {
   if (n === 0) return pingModels();
   if (n >= 10 && n <= 15) return runRepeated(n);
-  if (n === 16) return runVaried();
+  if (n === 16) return runVaried(opts.part);
   const checks: Check[] = []; const turns: any[] = [];
   const ck = (name: string, pass: boolean, detail?: any) => checks.push({ name, pass, ...(pass ? {} : { detail }) });
   const Q1 = "Which owner has the highest cost per confirmed registrant?";
@@ -206,7 +206,7 @@ async function runRepeated(n: number) {
 }
 
 // Test 16: 20 varied questions; expected numbers come from the engine at run time.
-async function runVaried() {
+async function runVaried(part?: number) {
   const S = (d: string) => getSnapshot(d);
   const F = await S("2025-04-20"), M15 = await S("2025-03-15"), M1 = await S("2025-03-01"), A1 = await S("2025-04-01"), F15 = await S("2025-02-15");
   const c = (s: any, id: string) => s.campaigns.find((x: any) => x.campaign_id === id);
@@ -238,7 +238,8 @@ async function runVaried() {
     { q: "Did brochure downloads predict show-up?", as_of: "2025-04-20", expect: [bro.exposed.show_up_pct, bro.not_exposed.show_up_pct] },
   ];
   const results: any[] = []; let h: Turn[] = [];
-  for (const x of Qs) {
+  const slice = part === 1 ? Qs.slice(0, 10) : part === 2 ? Qs.slice(10) : Qs;
+  for (const x of slice) {
     if (!x.followUp) h = [];
     const a = await ask(h, x.q, x.as_of);
     const missing = x.expect.filter((e) => !(typeof e === "number" ? hasNum(a.answer, e) || a.answer.includes(String(e)) : a.answer.toLowerCase().includes(String(e).toLowerCase())));
@@ -246,7 +247,7 @@ async function runVaried() {
     h = [...h, { role: "user", text: x.q }, { role: "model", text: a.answer }];
   }
   const lat = results.map((r) => r.latency_ms).sort((a, b) => a - b);
-  return { case: 16, pass: results.every((r) => r.pass), passed: results.filter((r) => r.pass).length, of: results.length,
+  return { case: 16, part: part ?? null, pass: results.every((r) => r.pass), passed: results.filter((r) => r.pass).length, of: results.length,
     latency_ms: { median: lat[Math.floor(lat.length / 2)], p90: lat[Math.ceil(lat.length * 0.9) - 1], max: lat[lat.length - 1] }, results };
 }
 
