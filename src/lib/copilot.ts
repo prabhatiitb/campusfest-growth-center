@@ -190,6 +190,7 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
         ...metricRow(o) };
     }),
     excluded_campaign_ids: ex,
+    ...(ex.length ? { excluded_campaigns: snap.campaigns.filter((c) => ex.includes(c.campaign_id)).map((c) => ({ campaign_id: c.campaign_id, campaign: c.campaign_name, owner: c.owner_name, ...metricRow(c) })) } : {}),
     ...(ex.length ? { totals_without_excluded: (() => {
       const xs = snap.campaigns.filter((c) => ex.includes(c.campaign_id));
       const sumK = (k: string) => xs.reduce((a, c: any) => a + (k === "confirmed" ? c.status.confirmed : c[k] || 0), 0);
