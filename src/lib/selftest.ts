@@ -22,9 +22,9 @@ async function ask(history: { role: "user" | "model"; text: string }[], question
 }
 const pub = (x: any) => { const { raw, ...rest } = x; return rest; };
 
-export async function runCase(n: number, opts: { keep?: boolean; part?: number } = {}) {
+export async function runCase(n: number, opts: { keep?: boolean; part?: number; runs?: number } = {}) {
   if (n === 0) return pingModels();
-  if ((n >= 10 && n <= 15) || n === 17 || n === 18) return runRepeated(n);
+  if ((n >= 10 && n <= 15) || n === 17 || n === 18) return runRepeated(n, opts.runs);
   if (n === 99) { // same action as the "Restore original 2025 data" button (POST /api/reset {scope:"data"})
     await resetData("data"); const m = await svc.meta(); const f = (await getSnapshot("2025-04-20")).funnel_totals;
     return { case: 99, restored: true, meta: m, visitors: f.visitors, spend_inr: f.spend_inr, pass: m.audit_since_reset === 0 && m.edited_rows === 0 && f.visitors === 2050 && f.spend_inr === 274000 };
@@ -163,9 +163,9 @@ const Q15 = "What was the gender split of visitors?";
 const Q17 = "How many verified visitors came from College Partnerships, and how many of them had downloaded the brochure?";
 const Q18 = "Of the people who visited only on Day 2, how many had registered beforehand?";
 
-async function runRepeated(n: number) {
+async function runRepeated(n: number, times = 3) {
   const runs: any[] = [];
-  for (let r = 0; r < 3; r++) {
+  for (let r = 0; r < Math.min(3, Math.max(1, times)); r++) {
     // variant: run 0 fresh (except 12, always 3rd turn); runs 1–2 = 3rd turn of a conversation
     const pIdx = n === 12 ? r : r === 0 ? -1 : r - 1;
     let h: Turn[] = pIdx >= 0 ? await prefix(pIdx) : [];
