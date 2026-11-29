@@ -405,7 +405,39 @@ const COUNTERFACTUAL_NOTE = "\n\nSERVER NOTE: this is a COUNTERFACTUAL question,
 
 /** Every number written in the text, with thousands separators (Indian or Western) removed. */
 export const numbersIn = (t: string) => new Set([...t.matchAll(/\d[\d,]*(?:\.\d+)?/g)].map((m) => Number(m[0].replace(/,/g, ""))).filter((n) => !Number.isNaN(n)));
-type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch"; detail: string };
+type Problem = { kind: "no_tools" | "bad_source" | "counterfactual" | "gate" | "total_mismatch" | "unsupported_figure"; detail: string; values?: number[] };
+
+// ₹ amounts written in text, with k / L / lakh / cr suffixes expanded ("₹15k" → 15000, "₹3.0L" → 300000).
+export function rupeesIn(t: string) {
+  const out: number[] = [];
+  for (const m of t.matchAll(/₹\s?(\d[\d,]*(?:\.\d+)?)\s*(k|K|L|lakh|lakhs|cr|crore)?\b/g)) {
+    const n = Number(m[1].replace(/,/g, "")); const u = (m[2] || "").toLowerCase();
+    out.push(Math.round(n * (u === "k" ? 1e3 : u.startsWith("l") ? 1e5 : u.startsWith("cr") ? 1e7 : 1)));
+  }
+  return out;
+}
+// every number present in tool results (numbers, numeric strings, numbers inside text fields)
+function toolNumbers(gathered: { result: any }[], question: string) {
+  const set = new Set<number>([150, 200, 110, 134, 300000, 100000, 25000, 10000, 15000, 0, ...rupeesIn(question), ...numbersIn(question)]);
+  const walk = (v: any) => {
+    if (v === null || v === undefined) return;
+    if (typeof v === "number") { set.add(v); set.add(Math.round(v)); return; }
+    if (typeof v === "string") { const n = toNum(v); if (n !== null) { set.add(n); set.add(Math.round(n)); } else numbersIn(v).forEach((x) => { set.add(x); set.add(Math.round(x)); }); return; }
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (typeof v === "object") Object.values(v).forEach(walk);
+  };
+  gathered.forEach((g) => walk(g.result));
+  return set;
+}
+/** ₹ figures in the answer that are neither in this turn's tool results nor a sum/difference of two of them (±1 for rounding). */
+function unsupportedRupees(text: string, nums: Set<number>) {
+  const near = (v: number) => nums.has(v) || nums.has(v - 1) || nums.has(v + 1);
+  const all = [...new Set(rupeesIn(text))];
+  const supported = all.filter(near);
+  // a difference or sum of two supported ₹ figures stated in the same answer is fine ("₹39 cheaper: ₹69 vs ₹108")
+  const derived = (v: number) => supported.some((a) => supported.some((b) => Math.abs(Math.abs(a - b) - v) <= 1 || Math.abs(a + b - v) <= 1));
+  return all.filter((v) => !near(v) && !derived(v));
+}
 function validate(text: string, question: string, called: Set<string>, gathered: { name: string; result: any }[]): Problem[] {
   const out: Problem[] = [];
   if (hasFigures(text) && called.size === 0) out.push({ kind: "no_tools", detail: "figures stated without any tool call in this turn" });
@@ -413,6 +445,10 @@ function validate(text: string, question: string, called: Set<string>, gathered:
     const named = TOOL_NAMES.filter((n) => new RegExp(`\\b${n}\\b`).test(m[1]));
     const bad = named.filter((n) => !called.has(n));
     if (bad.length) out.push({ kind: "bad_source", detail: `cites ${bad.join(", ")} which was not called in this turn` });
+  }
+  if (called.size > 0) {
+    const bad = unsupportedRupees(text, toolNumbers(gathered, question));
+    if (bad.length) out.push({ kind: "unsupported_figure", detail: `₹ figure(s) not in this turn's tool results: ${bad.map((b) => "₹" + b.toLocaleString("en-IN")).join(", ")}`, values: bad });
   }
   if (isCounterfactual(question) && !/upper bound|between 0 and|\b0\s*(–|-|to)\s*[\d,]+|not a causal|isn['’]t a causal|cannot (say|know) how many|true (loss|effect) is unknown/i.test(text))
     out.push({ kind: "counterfactual", detail: "counterfactual answered as fact" });
@@ -437,7 +473,14 @@ const CORRECTION: Record<Problem["kind"], string> = {
   counterfactual: "Your previous draft stated a counterfactual as fact. Follow the counterfactual policy exactly: N first-touch-attributed visitors is an UPPER BOUND; the true loss is between 0 and N; no holdout in 2025; suggest a 2027 geo holdout.",
   gate: "Your previous draft applied the ₹150 gate to a budget-neutral move. Incremental spend is ₹0, so the gate does not apply: report net visitors gained and the new average ₹/visitor, and say the gate doesn't apply.",
   total_mismatch: "Your previous draft presented a SQL total that contradicts the engine's canonical figure. Report the canonical figure and flag the discrepancy.",
+  unsupported_figure: "Your previous draft stated a ₹ figure that is not in the tool results (you computed it yourself). Quote only figures that the tools returned; if a figure you want isn't there, say so or call a tool that returns it.",
 };
+// last resort for a stray computed figure: drop the sentences/bullets that contain it, keep the rest of a grounded answer
+function stripUnsupported(text: string, values: number[]) {
+  const hit = (seg: string) => rupeesIn(seg).some((v) => values.includes(v));
+  const lines = text.split("\n").map((line) => (hit(line) ? line.split(/(?<=[.;])\s+/).filter((x) => !hit(x)).join(" ") : line)).filter((l) => l.trim() && !/^[-*•]\s*$/.test(l.trim()));
+  return lines.join("\n") + "\n(One figure that wasn't in the tool results was removed.)";
+}
 
 // deterministic answers used when a regenerated answer still fails validation
 async function counterfactualFallback(question: string, ctx: { as_of: string }) {
@@ -569,6 +612,11 @@ export async function chat(history: ChatTurn[], message: string, ctx: { as_of: s
     emit({ type: "status", text: "Re-checking the answer against live data…" });
     const force = problems.some((p) => p.kind === "no_tools" || p.kind === "bad_source");
     out = await runModels(force, baseExtra + "\n\nCORRECTION: " + [...new Set(problems.map((p) => CORRECTION[p.kind]))].join(" "));
+  }
+  // a grounded answer whose only fault is a self-computed ₹ figure: remove that figure rather than discard the answer
+  if (out && problems.length && problems.every((p) => p.kind === "unsupported_figure")) {
+    const vals = problems.flatMap((p) => p.values || []);
+    return { text: stripUnsupported(out.text, vals), drafts: dedupe(drafts), trace, model: out.model, ms: elapsed(), rounds: out.rounds, attempts, regenerated, stripped: vals };
   }
   // deterministic fallback: never return an ungrounded or policy-breaking answer
   let text: string;

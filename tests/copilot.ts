@@ -1,5 +1,5 @@
 if (!process.env.DATABASE_URL) process.env.PGLITE_MEMORY = "1";
-import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn } from "../src/lib/copilot";
+import { runTool, chat, crossCheck, hasFigures, isCounterfactual, numbersIn, rupeesIn } from "../src/lib/copilot";
 let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++; console.log(`${c ? "PASS" : "FAIL"}  ${n}`, c ? "" : x ?? ""); };
 (async () => {
   const ctx = { as_of: "2025-02-15" }; const drafts: any[] = [];
@@ -130,6 +130,14 @@ let fails = 0; const ok = (n: string, c: boolean, x?: any) => { if (!c) fails++;
     return { ok: false, status: 503, text: async () => "high demand" }; };
   const b2: any = await chat([], "How many verified visitors came from College Partnerships, and how many of them had downloaded the brochure?", { as_of: "2025-04-20", page: "Overview" });
   ok("fallback: plain sentence with the tool's figures, no JSON, no unrelated owners", b2.fallback && /385 visitors; 310 brochure downloads/.test(b2.text) && !/[{}"]/.test(b2.text) && !/Nisha|Arjun|Meera|Dev /.test(b2.text), b2.text);
+  // ---- self-computed ₹ figures (e.g. "Arjun ₹209") are caught; differences of tool figures are allowed ----
+  let k3 = 0;
+  (globalThis as any).fetch = async () => { k3++; const parts = k3 % 2 === 1 ? [{ functionCall: { name: "get_snapshot", args: { as_of: "2025-04-20", exclude_campaign_ids: ["C03"] } } }]
+    : [{ text: "Nisha Rao: ₹16,000 ÷ 185 = ₹86.\n- Arjun Verma drops to ₹209 (₹1,07,000 − ₹26,000 ÷ 631).\n- Referrals are ₹39 cheaper per visitor than Ambassadors (₹69 vs ₹108). (source: get_snapshot)" }];
+    return { ok: true, json: async () => ({ candidates: [{ content: { role: "model", parts } }] }) }; };
+  const r3: any = await chat([], "What is Nisha's cost per confirmed if we exclude Creator Partners?", { as_of: "2025-04-20", page: "Overview" });
+  ok("computed ₹209 detected, regenerated, then stripped; ₹39 difference kept", /₹86/.test(r3.text) && !/209/.test(r3.text) && /₹39 cheaper/.test(r3.text) && r3.regenerated.some((x: string) => /unsupported_figure/.test(x)), r3.text);
+  ok("rupeesIn expands k/L", rupeesIn("move ₹15k and ₹3.0L and ₹2,74,000").join() === "15000,300000,274000");
   // ---- bug 2: attendance segments and partition cross-check ----
   const at2 = await runTool("get_attendance", { as_of: "2025-04-20" }, { as_of: "2025-04-20" }, []);
   const sg = at2.visitor_segments;
