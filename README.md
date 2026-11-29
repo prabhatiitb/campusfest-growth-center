@@ -252,6 +252,7 @@ The thresholds are editable under Execution → Thresholds. Each one is evaluate
   - The answer must lead with: "Paid Social has 340 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 340, because some would likely have come via other channels."
   - It then suggests a 2027 geo holdout.
   - An answer that states the number as the loss is regenerated, then replaced by a deterministic template.
+- **G. Owner ↔ campaign pairings.** Ownership statements in an answer are checked against the campaigns table (see review round 4).
 - **F. Gate logic.** The ₹150 gate applies only to new spend: (new spend − old spend on the same channels) ÷ extra visitors.
   - `simulate_plan` returns `incremental_spend_inr`, `budget_neutral`, `net_visitors_gained`, the new average ₹/visitor, and `spend_gate.applies`.
   - For a budget-neutral move the gate doesn't apply, and the answer reports net visitors instead.
@@ -426,6 +427,18 @@ Final-build answers:
 - Tests 1–16 were not re-run on the final build `a22600f`. That build only adds `too_few_to_call` and a test-runner option.
 - Tests 17–18 ran once each on the final build, not 3 times.
 - The browser latency measurement (median 3.3 s, p90 16.4 s) is from round 2 and was not repeated.
+
+**Review round 4 (29 Nov): owner–campaign pairing**
+
+- **Finding:** "What is Arjun Verma's cost per visitor if we exclude Organic Search?" got the right number (₹274) but said Organic Search "is not part of Arjun's portfolio". Arjun owns Paid Social (C02) and Organic Search (C06).
+- **Fix:**
+  - `get_snapshot` owner rows now list `campaigns_owned`. With exclusions they also list `campaigns_in_these_figures` and `excluded_from_these_figures`.
+  - The verifier checks every owner ↔ campaign pairing an answer states against the campaigns table: a false "X owns Y", a false "Y is not part of X's portfolio", and an owner's parenthesised campaign list.
+  - A wrong pairing is regenerated with the real ownership map. If it appears again, that sentence is removed.
+- **Live test 19** (build `a8d5b60`, run once; the other tests were not re-run): **pass**, 6.7 s, no regeneration.
+  - Answer: "Arjun Verma: ₹93,000 spend ÷ 340 visitors = ₹274 per visitor".
+  - It also notes that Organic Search (C06) is owned by Arjun Verma and was excluded at the user's request.
+- **Data restored afterwards:** 0 edited rows, 0 audit entries since the reset, 2,050 visitors, ₹2,74,000.
 
 ## 11. Known limitations
 
