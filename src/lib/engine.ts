@@ -214,6 +214,9 @@ export function attendanceByDay(ix: Index, asOfDay: string) {
     visited_on_all_days: days.length > 1 ? [...count.values()].filter((n) => n === days.length).length : null,
     visited_on_exactly_one_day: [...count.values()].filter((n) => n === 1).length,
     total_unique_visitors: seen.size,
+    answer_line: days.length > 1
+      ? days.map((d, i) => i === 0 ? `Day 1 (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} unique visitors` : `Day ${i + 1} (${d}): ${byDay.get(d)!.size.toLocaleString("en-IN")} (${(firstTime.get(d) || 0).toLocaleString("en-IN")} first-time, ${(byDay.get(d)!.size - (firstTime.get(d) || 0)).toLocaleString("en-IN")} returning)`).join(" · ") + ` · both days: ${[...count.values()].filter((n) => n === days.length).length.toLocaleString("en-IN")} · total unique: ${seen.size.toLocaleString("en-IN")}`
+      : null,
     check: days.length ? `sum of day uniques (${days.map((d) => byDay.get(d)!.size).join(" + ")}) − visitors on both days = total unique` : "event has not started",
   };
 }

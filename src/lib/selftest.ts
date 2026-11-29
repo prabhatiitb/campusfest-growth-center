@@ -11,7 +11,7 @@ const noTools = (r: any) => !r.trace?.length;
 
 // The Gemini key is on the free tier (per-minute request cap), so the harness spaces questions out.
 // The gap is NOT part of the measured latency.
-const PACE_MS = Number(process.env.SELFTEST_PACE_MS ?? 9000);
+const PACE_MS = Number(process.env.SELFTEST_PACE_MS ?? 12000);
 let lastAsk = 0;
 async function ask(history: { role: "user" | "model"; text: string }[], question: string, as_of: string) {
   const wait = lastAsk + PACE_MS - Date.now(); if (wait > 0) await new Promise((r) => setTimeout(r, wait));
