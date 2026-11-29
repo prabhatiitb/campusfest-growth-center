@@ -248,7 +248,7 @@ The thresholds are editable under Execution → Thresholds. Each one is evaluate
 - **D. Total cross-check.** Every SQL result carries the engine's canonical totals for the selected date and for the final date: visitors, registrations, confirmed, identified, spend.
   - A total column that matches neither is flagged as a mismatch.
   - The answer must then give the canonical figure and flag the discrepancy. If it doesn't, the answer is regenerated.
-- **E. Counterfactuals follow the causal policy.** Phrases like "if we had never…", "without X…", "would have…" and "what if we hadn't…" are detected on the server.
+- **E. Counterfactuals follow the causal policy.** Only hypothetical past outcomes are treated as counterfactuals on the server: "if we had never…", "would have…", "had we not…", "what if we hadn't…". "Without / excluding X" next to a metric is an exclusion filter (see review round 5).
   - The answer must lead with: "Paid Social has 340 first-touch-attributed visitors; with no holdout in 2025, the true loss is somewhere between 0 and 340, because some would likely have come via other channels."
   - It then suggests a 2027 geo holdout.
   - An answer that states the number as the loss is regenerated, then replaced by a deterministic template.
@@ -439,6 +439,33 @@ Final-build answers:
   - Answer: "Arjun Verma: ₹93,000 spend ÷ 340 visitors = ₹274 per visitor".
   - It also notes that Organic Search (C06) is owned by Arjun Verma and was excluded at the user's request.
 - **Data restored afterwards:** 0 edited rows, 0 audit entries since the reset, 2,050 visitors, ₹2,74,000.
+
+**Review round 5 (29 Nov): counterfactual detector too broad**
+
+**Finding.** "Which campaigns does Nisha Rao own, and what is her cost per visitor without Community Groups?" got the counterfactual template ("Community Groups has 165 first-touch-attributed visitors…"). Both parts of the question were ignored.
+
+**Fixes**
+- **Question classifier.** Each question is now classified as one of four kinds:
+  - **Counterfactual:** only a hypothetical past outcome, such as "would have", "if we had (never/not)", "had we not", "if we hadn't", "what would have happened if".
+  - **Exclusion filter:** "without / excluding / except / minus X" next to a metric. It is routed to `get_snapshot` with `exclude_campaign_ids` and never uses the template.
+  - **Unsure:** both policies are described to the model and the model decides. No template is substituted.
+  - **Plain:** everything else.
+- **Multi-part questions.** Each part must be addressed: named owners mentioned, the full campaign list for "which campaigns does X own", and a figure where one is asked for. An answer that misses a part is regenerated once. The regenerated answer is kept, never swapped for a template.
+- **Excluded campaigns.** `get_snapshot` with exclusions now also returns `totals_without_excluded` (for example, visitors 2,050 → 1,710 without Paid Social) and the excluded campaigns' own rows.
+- **Self-computed people counts.** These are now checked like ₹ figures: they must be in the tool results or a difference of two counts in the answer.
+  - This was found when a test-21 answer stated "1,850 visitors excluding Community Groups"; the correct figure is 2,050 − 165 = 1,885.
+  - The first test-14 run stated "2,390 → 2,050", which is the total plus Paid Social, read wrongly.
+
+**Live tests** (one run each, as requested; no other tests re-run)
+
+| Test | Build | Result | Latency | Notes |
+|---|---|---|---|---|
+| 20 | `5f9b932` | ✅ pass | 4.0 s | "Nisha Rao owns Creator Partners (C03) and Community Groups (C07)"; without Community Groups: ₹59,000 ÷ 175 = ₹337. `get_snapshot` with `exclude_campaign_ids:["C07"]`. No template. |
+| 21 | `5f9b932` | ✅ pass | 19.8 s | "Community Groups has 165 first-touch-attributed visitors; … between 0 and 165"; 2027 geo holdout. Also contained the wrong "1,850" count; the count check added afterwards now catches it. Not re-run. |
+| 14 | `4aad5f2` | ✅ checks pass | 8.2 s | Template wording correct, but it said "2,390 → 2,050" (wrong). That led to the `totals_without_excluded` fix. |
+| 14 (re-run) | `3973106` | ✅ pass | 15.4 s | "Paid Social has 340 first-touch-attributed visitors; … between 0 and 340"; visitors 2,050 → 1,710 without Paid Social. One regeneration: ₹93,000 was flagged because the excluded campaign's row was missing from the result (fixed in `facc2db`). |
+
+**Data restored:** 0 edited rows, 0 audit entries since the reset, 2,050 visitors, ₹2,74,000.
 
 ## 11. Known limitations
 
