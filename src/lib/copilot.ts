@@ -159,7 +159,7 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
     as_of: snap.as_of, phase: snap.phase, days_until_event: snap.days_until_event,
     active_target: tg && { version: tg.version, identified_goal: tg.identified_goal, registration_goal: tg.registration_goal, visitors_goal: tg.visitors_goal, budget_inr: tg.budget },
     funnel_totals: {
-      ...metricRow(t), walk_in_visitors: t.walk_in_visitors, registered_visitors: t.visitors - t.walk_in_visitors, verified_admissions: t.verified_admissions,
+      ...metricRow(t), walk_in_visitors: t.walk_in_visitors, registered_visitors: t.visitors - t.walk_in_visitors, admission_entries: t.verified_admissions,
       progress_vs_target_pct: tg && { identified: pctOf(t.identified, tg.identified_goal), registrations: pctOf(t.registrations, tg.registration_goal), visitors: pctOf(t.visitors, tg.visitors_goal), budget_used: pctOf(t.spend, tg.budget) },
       projected_visitors_on_event_day: post ? null : proj.projected_visitors,
     },
@@ -170,6 +170,7 @@ export async function getSnapshot(asOfIn: string, exclude: string[] = []) {
     signals: { counts, alerts: signals.filter((s) => s.status === "red" || s.status === "amber").map((s) => ({ rule: s.label, scope: s.scope_name, status: s.status, value: s.value === null ? null : s.unit === "ratio" ? `${r1(s.value * 100)}%` : s.unit === "INR" ? `₹${r0(s.value)}` : r1(s.value), sample: s.sample, action: s.action })) },
     notes: [
       "funnel_totals cover all campaigns plus walk-ins; visitors include walk-ins; show_up_pct = confirmed_who_visited ÷ confirmed (walk-ins excluded).",
+      "admission_entries = verified admitted check-in EVENTS (gate entries), not people: one person can enter several times. People = visitors (registered_visitors + walk_in_visitors). Never decompose admission_entries into people.",
       "campaign visitors = registered people credited to the campaign with a verified admission (any status); ₹/visitor = spend ÷ those visitors.",
       "intent_rate_pct = confirmed_with_intent ÷ confirmed (confirmed registrants who downloaded the brochure or asked a question); show_up_pct = confirmed_who_visited ÷ confirmed.",
       post ? "Event has happened: show-up and ₹/visitor are actuals." : "Before the event (12 Apr 2025): show-up and ₹/visitor are null; use intent_rate_pct and projected visitors.",
